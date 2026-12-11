@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `workspace_id=` on `client.views.create()`, `client.files.upload()`,
+  `client.sources.create_data_source()` and `client.library.build_view()` /
+  `build_view_stream()` (sync and async).
+- `--workspace` / `-w` after the command on `view new`, `file upload`,
+  `source new` and the `library` create commands (`create-collection`,
+  `create-question`, `add-refining`, `record-fact`, `kpi-create`,
+  `view-build`). It takes an id, slug or name, and wins over the global flag
+  and `querri workspace use`.
+
+### Changed
+
+- The CLI's create commands send the active workspace in the request, so one
+  you cannot create in is an error. It used to be dropped, and the item
+  landed in your personal workspace.
+
 ## 2.2.0 (2026-10-31)
 
 ### Added

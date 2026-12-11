@@ -28,13 +28,14 @@ Reading workspaces works either way: `querri workspace list` / `show` /
 `/api/v1/workspaces` routes. A login sees the workspaces it can enter; an API
 key sees every workspace in the organization.
 
-Library creates (collections, questions, facts, KPIs) send the active workspace
-as `workspace_id`, so an API key can home them too.
+Everything you create lands in a workspace: the one you name, else the active
+one, else your personal workspace (for an API key, the personal workspace of the
+person it acts as). Views, sources, uploads and Library creates (collections,
+questions, facts, KPIs) send the active workspace as `workspace_id`, so they work
+with an API key too. A key bound to a workspace always creates there.
 
-Uploads, projects, and `workspace new` / `add-member` / `move` still need a
-signed-in user (`querri auth login`): under an API key the server has no
-membership roster to check the claim against, and those creates land in the key
-owner's personal workspace.
+`workspace new` / `add-member` / `move` still need a signed-in user
+(`querri auth login`).
 
 ## Choosing one
 
@@ -50,7 +51,12 @@ querri workspace use --none        # "Everything": creates go to your personal
 
 ```bash
 querri -w sales source list
+querri view new --name Orders --sql "..." --workspace sales
+querri file upload q3.csv --workspace sales
+querri library create-collection "Revenue" --workspace sales
 ```
+
+Create commands take it after the command too. In CI, set `QUERRI_WORKSPACE_ID`.
 
 A slug, a name, or an id all work; the CLI resolves it to an id before sending
 it. That resolution costs one extra call and is worth it — the server silently
@@ -132,11 +138,12 @@ with `client.library.move_node(node_id, workspace_id)` /
 
 ## Two things worth knowing
 
-**The claim is a hint the server may refuse.** Name a workspace you are not a
-member of and homing falls closed to your personal workspace rather than
-failing — you would otherwise lose access to the thing you just created. So
-read the resolved answer (`file.workspace_id`, `AskResponse.workspace_id`)
-rather than assuming the claim you sent was honoured.
+**Naming a workspace you cannot create in is an error.** A create that sends
+`workspace_id` (every CLI create does, and the SDK's `workspace_id` argument) is
+refused with a 403. The client-wide `Querri(workspace_id=...)` on its own is only
+a hint: on a create that does not pass `workspace_id`, a workspace you are not a
+member of is ignored and the item lands in your personal workspace. Read the
+answer (`file.workspace_id`, `AskResponse.workspace_id`) if it matters.
 
 **Scoping narrows what an agent searches, and it is not absolute.** When a
 workspace holds very little that relates to the question, the planner may widen
