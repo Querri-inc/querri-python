@@ -40,9 +40,9 @@ def _default_headers(config: ClientConfig) -> dict[str, str]:
     ``X-Querri-Workspace`` is sent whenever the client has an active workspace. It
     is the same header the web app's workspace switcher sends, and it is what makes
     an SDK upload land in a named workspace instead of the caller's personal one.
-    Note the server ignores it for API-key auth (there is no user whose membership
-    could validate the claim) — workspace scoping needs a signed-in identity, i.e.
-    ``querri auth login``.
+    It is a hint: the server honours it only when the person behind the request (for
+    an API key, the person it acts as) is a member, and otherwise drops it. The create
+    methods' ``workspace_id`` argument asks by name, and is refused instead of dropped.
     """
     headers: dict[str, str] = {
         "User-Agent": config.user_agent,

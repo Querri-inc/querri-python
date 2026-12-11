@@ -9,7 +9,12 @@ from typing import TYPE_CHECKING, Any
 
 import typer
 
-from querri.cli._context import get_client
+from querri.cli._context import (
+    WORKSPACE_OPTION,
+    get_client,
+    use_workspace_flag,
+    workspace_kwarg,
+)
 
 if TYPE_CHECKING:
     from querri._client import Querri
@@ -132,6 +137,7 @@ def upload_file(
         help="Parallel uploads. The server parses off a queue, so this bounds "
         "how many files are in flight, not how hard it is hit.",
     ),
+    workspace: str | None = WORKSPACE_OPTION,
 ) -> None:
     """Upload a file (supports glob patterns for batch upload).
 
@@ -159,6 +165,7 @@ def upload_file(
             )
             raise typer.Exit(code=1)
     obj = ctx.ensure_object(dict)
+    use_workspace_flag(ctx, workspace)
     client = get_client(ctx)
 
     # Expand glob patterns
@@ -185,7 +192,9 @@ def upload_file(
 
     def _upload(file_path: Path) -> File:
         return client.files.upload(
-            str(file_path), name=name if len(matches) == 1 else None
+            str(file_path),
+            name=name if len(matches) == 1 else None,
+            **workspace_kwarg(client),
         )
 
     results: list[File] = []
