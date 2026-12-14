@@ -83,20 +83,23 @@ class Sources:
         *,
         name: str,
         rows: builtins.list[dict[str, Any]],
+        workspace_id: str | None = None,
     ) -> Source:
         """Create a new data source with inline JSON data.
 
         Args:
             name: Display name for the source (1-200 chars).
             rows: List of row dicts. All rows should share the same keys.
+            workspace_id: Workspace to create it in. Defaults to the client's
+                active workspace, else your private one.
 
         Returns:
             Source object with id, name, columns, row_count, updated_at.
         """
-        resp = self._http.post(
-            "/sources",
-            json={"name": name, "rows": rows},
-        )
+        body: dict[str, Any] = {"name": name, "rows": rows}
+        if workspace_id:
+            body["workspace_id"] = workspace_id
+        resp = self._http.post("/sources", json=body)
         return Source.model_validate(resp.json())
 
     def get(self, source_id: str) -> dict[str, Any]:
@@ -440,20 +443,23 @@ class AsyncSources:
         *,
         name: str,
         rows: builtins.list[dict[str, Any]],
+        workspace_id: str | None = None,
     ) -> Source:
         """Create a new data source with inline JSON data.
 
         Args:
             name: Display name for the source (1-200 chars).
             rows: List of row dicts. All rows should share the same keys.
+            workspace_id: Workspace to create it in. Defaults to the client's
+                active workspace, else your private one.
 
         Returns:
             Source object with id, name, columns, row_count, updated_at.
         """
-        resp = await self._http.post(
-            "/sources",
-            json={"name": name, "rows": rows},
-        )
+        body: dict[str, Any] = {"name": name, "rows": rows}
+        if workspace_id:
+            body["workspace_id"] = workspace_id
+        resp = await self._http.post("/sources", json=body)
         return Source.model_validate(resp.json())
 
     async def get(self, source_id: str) -> dict[str, Any]:

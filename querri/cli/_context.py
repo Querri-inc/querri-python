@@ -91,6 +91,36 @@ def _active_workspace(ctx: typer.Context) -> str | None:
     return None
 
 
+#: ``--workspace`` on a create command. The same flag exists globally
+#: (``querri -w finance view new``); here it can follow the command too.
+WORKSPACE_OPTION: Any = typer.Option(
+    None,
+    "--workspace",
+    "-w",
+    help="Workspace to create it in: id, slug or name. Default: the active "
+    "workspace (`querri workspace use`), else your private one.",
+    show_default=False,
+)
+
+
+def use_workspace_flag(ctx: typer.Context, workspace: str | None) -> None:
+    """Let a command's own ``--workspace`` win over the global one. Call it
+    before :func:`get_client`, which resolves the name and sends it."""
+    if workspace:
+        ctx.ensure_object(dict)["workspace"] = workspace
+
+
+def workspace_kwarg(client: Any) -> dict[str, str]:
+    """``{"workspace_id": ...}`` for a create call, or ``{}`` with none active.
+
+    The header alone is only a hint: the server drops one it cannot honour and
+    creates in your private workspace. Named in the request, a workspace you
+    cannot create in is an error instead.
+    """
+    ws = getattr(client, "workspace_id", None)
+    return {"workspace_id": ws} if isinstance(ws, str) and ws else {}
+
+
 def get_client(ctx: typer.Context) -> Querri:
     """Construct a Querri client from CLI context options.
 

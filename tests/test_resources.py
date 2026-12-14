@@ -14,7 +14,7 @@ import httpx
 import pytest
 import respx
 
-from querri._base_client import SyncHTTPClient
+from querri._base_client import AsyncHTTPClient, SyncHTTPClient
 from querri._config import ClientConfig
 
 BASE = "https://test.querri.com/api/v1"
@@ -32,6 +32,10 @@ def _make_config() -> ClientConfig:
 
 def _http() -> SyncHTTPClient:
     return SyncHTTPClient(_make_config())
+
+
+def _async_http() -> AsyncHTTPClient:
+    return AsyncHTTPClient(_make_config())
 
 
 # =========================================================================
@@ -988,6 +992,42 @@ class TestViews:
         assert result["uuid"] == "view_draft"
         # Body should be an empty JSON object
         assert route.calls[0].request.content in (b"{}", b"{ }")
+
+    @respx.mock
+    async def test_every_create_sends_the_workspace_it_is_given(self, tmp_path):
+        """Break: drop `workspace_id` from any one request and its row goes missing."""
+        from querri.resources.files import AsyncFiles, Files
+        from querri.resources.sources import AsyncSources, Sources
+        from querri.resources.views import AsyncViews, Views
+
+        path = tmp_path / "a.csv"
+        path.write_text("x\n1\n")
+        sent = {
+            "views": respx.post(f"{BASE}/views").respond(201, json={"id": "v"}),
+            "sources": respx.post(f"{BASE}/sources").respond(
+                201, json={"id": "s", "name": "n"}
+            ),
+            "files": respx.post(f"{BASE}/files/upload").respond(
+                201, json={"id": "f", "name": "a.csv"}
+            ),
+        }
+        rows = [{"x": 1}]
+        Views(_http()).create(name="v", workspace_id="workspace_fin")
+        Sources(_http()).create_data_source(
+            name="n", rows=rows, workspace_id="workspace_fin"
+        )
+        Files(_http()).upload(str(path), workspace_id="workspace_fin")
+        await AsyncViews(_async_http()).create(name="v", workspace_id="workspace_fin")
+        await AsyncSources(_async_http()).create_data_source(
+            name="n", rows=rows, workspace_id="workspace_fin"
+        )
+        await AsyncFiles(_async_http()).upload(str(path), workspace_id="workspace_fin")
+
+        named = {
+            name: [b"workspace_fin" in c.request.content for c in route.calls]
+            for name, route in sent.items()
+        }
+        assert named == dict.fromkeys(sent, [True, True])
 
     @respx.mock
     def test_list(self):

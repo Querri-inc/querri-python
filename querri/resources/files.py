@@ -27,12 +27,15 @@ class Files:
         file_path: str,
         *,
         name: str | None = None,
+        workspace_id: str | None = None,
     ) -> File:
         """Upload a file.
 
         Args:
             file_path: Local path to the file to upload.
             name: Optional display name (defaults to filename).
+            workspace_id: Workspace to create it in. Defaults to the client's
+                active workspace, else your private one.
 
         Returns:
             File object with id, name, size, content_type.
@@ -43,6 +46,7 @@ class Files:
             resp = self._http.post(
                 "/files/upload",
                 files=files,
+                data={"workspace_id": workspace_id} if workspace_id else None,
                 headers={"filename": filename},
             )
         return File.model_validate(resp.json())
@@ -105,12 +109,15 @@ class AsyncFiles:
         file_path: str,
         *,
         name: str | None = None,
+        workspace_id: str | None = None,
     ) -> File:
         """Upload a file.
 
         Args:
             file_path: Local path to the file to upload.
             name: Optional display name (defaults to filename).
+            workspace_id: Workspace to create it in. Defaults to the client's
+                active workspace, else your private one.
 
         Returns:
             File object with id, name, size, content_type.
@@ -121,6 +128,7 @@ class AsyncFiles:
             resp = await self._http.post(
                 "/files/upload",
                 files=files,
+                data={"workspace_id": workspace_id} if workspace_id else None,
                 headers={"filename": filename},
             )
         return File.model_validate(resp.json())

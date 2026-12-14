@@ -11,7 +11,13 @@ from typing import Any
 
 import typer
 
-from querri.cli._context import _resolve_workspace, get_client
+from querri.cli._context import (
+    WORKSPACE_OPTION,
+    _resolve_workspace,
+    get_client,
+    use_workspace_flag,
+    workspace_kwarg,
+)
 from querri.cli._output import (
     handle_api_error,
     print_detail,
@@ -206,10 +212,12 @@ def create_collection(
             "in the same call."
         ),
     ),
+    workspace: str | None = WORKSPACE_OPTION,
 ) -> None:
     """Create a Collection inside a Library, optionally seeded with an anchor
     question."""
     obj = ctx.ensure_object(dict)
+    use_workspace_flag(ctx, workspace)
     client = get_client(ctx)
     lib_id = _resolve_library_id(library_id, client)
     try:
@@ -259,9 +267,11 @@ def create_question(
         "--refining",
         help="Create a RefiningQuestion (default: AnchorQuestion).",
     ),
+    workspace: str | None = WORKSPACE_OPTION,
 ) -> None:
     """Create an AnchorQuestion or RefiningQuestion."""
     obj = ctx.ensure_object(dict)
+    use_workspace_flag(ctx, workspace)
     client = get_client(ctx)
     lib_id = _resolve_library_id(library_id, client)
     display_name = name or question_text[:50]
@@ -551,9 +561,11 @@ def add_refining(
     name: str = typer.Option(
         None, "--name", help="Display name (default: first 50 chars)."
     ),
+    workspace: str | None = WORKSPACE_OPTION,
 ) -> None:
     """Create a RefiningQuestion and link it (REFINES) to an AnchorQuestion."""
     obj = ctx.ensure_object(dict)
+    use_workspace_flag(ctx, workspace)
     client = get_client(ctx)
     lib_id = _resolve_library_id(library_id, client)
     try:
@@ -1153,6 +1165,7 @@ def record_fact(
     name: str = typer.Option(
         None, "--name", help="Display name (default: first 80 chars)."
     ),
+    workspace: str | None = WORKSPACE_OPTION,
 ) -> None:
     """Record a Fact and attach it (via ABOUT edges) to one or more nodes.
 
@@ -1162,6 +1175,7 @@ def record_fact(
     recorded and a warning says which.
     """
     obj = ctx.ensure_object(dict)
+    use_workspace_flag(ctx, workspace)
     client = get_client(ctx)
     lib_id = _resolve_library_id(library_id, client)
     fact_kind = _check_fact_kind(client, fact_kind, is_json=bool(obj.get("json")))
@@ -1442,11 +1456,13 @@ def view_build(
     instructions: str = typer.Option(
         None, "--instructions", help="Tailored brief for the Views agent."
     ),
+    workspace: str | None = WORKSPACE_OPTION,
 ) -> None:
     """Build a View into a Collection (headless — no chat). Streams the Views
     agent and prints the resulting view id + status. Can take 30-90s.
     """
     obj = ctx.ensure_object(dict)
+    use_workspace_flag(ctx, workspace)
     client = get_client(ctx)
     is_json = bool(obj.get("json"))
     lib_id = _maybe_library_id(library_id, client)
@@ -1472,6 +1488,7 @@ def view_build(
             name=name,
             summary=summary,
             instructions=instructions,
+            **workspace_kwarg(client),
         ):
             etype = ev.get("type", "")
             if etype == "data-view-built":
@@ -1629,6 +1646,7 @@ def kpi_create(
     state: str = typer.Option(
         "draft", "--state", help="draft | active | deprecated | aspirational"
     ),
+    workspace: str | None = WORKSPACE_OPTION,
 ) -> None:
     """Create a KPI node in the Data Library.
 
@@ -1637,6 +1655,7 @@ def kpi_create(
     (`querri library view-build`) and link the KPI to the question it answers.
     """
     obj = ctx.ensure_object(dict)
+    use_workspace_flag(ctx, workspace)
     client = get_client(ctx)
     lib_id = _resolve_library_id(library_id, client)
     categories = _match_categories(

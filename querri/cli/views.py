@@ -8,7 +8,12 @@ from typing import Any
 
 import typer
 
-from querri.cli._context import get_client
+from querri.cli._context import (
+    WORKSPACE_OPTION,
+    get_client,
+    use_workspace_flag,
+    workspace_kwarg,
+)
 from querri.cli._output import (
     handle_api_error,
     print_detail,
@@ -44,6 +49,7 @@ def new_view(
     prompt: str | None = typer.Option(
         None, "--prompt", help="Describe the view with AI (optional)."
     ),
+    workspace: str | None = WORKSPACE_OPTION,
 ) -> None:
     """Create a new view — directly with SQL or via the AI authoring agent.
 
@@ -83,6 +89,7 @@ def new_view(
         prompt = input("AI prompt (optional, press Enter to skip): ").strip() or None
 
     obj = ctx.ensure_object(dict)
+    use_workspace_flag(ctx, workspace)
     client = get_client(ctx)
 
     if prompt:
@@ -93,6 +100,7 @@ def new_view(
                 name=name or None,
                 sql_definition=sql or None,
                 description=description or None,
+                **workspace_kwarg(client),
             )
         except Exception as exc:
             raise typer.Exit(
@@ -147,7 +155,10 @@ def new_view(
         # ── Direct create flow ────────────────────────────────────────────────
         try:
             result = client.views.create(
-                name=name, sql_definition=sql, description=description
+                name=name,
+                sql_definition=sql,
+                description=description,
+                **workspace_kwarg(client),
             )
         except Exception as exc:
             raise typer.Exit(

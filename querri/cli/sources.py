@@ -8,7 +8,12 @@ from pathlib import Path
 
 import typer
 
-from querri.cli._context import get_client
+from querri.cli._context import (
+    WORKSPACE_OPTION,
+    get_client,
+    use_workspace_flag,
+    workspace_kwarg,
+)
 from querri.cli._output import (
     handle_api_error,
     print_detail,
@@ -438,6 +443,7 @@ def new_data_source(
         dir_okay=False,
         resolve_path=True,
     ),
+    workspace: str | None = WORKSPACE_OPTION,
 ) -> None:
     """Create a new data source from JSON data.
 
@@ -452,6 +458,7 @@ def new_data_source(
             )
             raise typer.Exit(code=1)
     obj = ctx.ensure_object(dict)
+    use_workspace_flag(ctx, workspace)
     client = get_client(ctx)
 
     try:
@@ -484,7 +491,9 @@ def new_data_source(
         raise typer.Exit(code=1) from None
 
     try:
-        source = client.sources.create_data_source(name=name, rows=rows)
+        source = client.sources.create_data_source(
+            name=name, rows=rows, **workspace_kwarg(client)
+        )
     except Exception as exc:
         raise typer.Exit(code=handle_api_error(exc, is_json=obj.get("json"))) from None
 

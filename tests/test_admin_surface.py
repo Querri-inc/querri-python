@@ -155,6 +155,50 @@ class TestWorkspaceCli:
         assert result.exit_code == 0, result.output
         assert json.loads(result.output)[0]["email"] == "a@x.com"
 
+    @respx.mock
+    def test_every_create_command_takes_a_workspace(self, tmp_path: Path) -> None:
+        """After the command, by slug, over the global flag, and in the request body
+        (so the server refuses one it cannot honour). With none, nothing is sent.
+        Break: drop `use_workspace_flag` or the body field from any one command."""
+        respx.get(f"{CLI_BASE}/workspaces").mock(
+            return_value=httpx.Response(200, json={"data": _WS})
+        )
+        path = tmp_path / "a.csv"
+        path.write_text("x\n1\n")
+        rows = tmp_path / "rows.json"
+        rows.write_text('[{"x": 1}]')
+        lib = ["-l", "lib_1"]
+        cases = {
+            "/views": (
+                ["view", "new", "--name", "v", "--sql", "SELECT 1"], {"id": "v"}),
+            "/files/upload": (
+                ["file", "upload", str(path)], {"id": "f", "name": "a.csv"}),
+            "/sources": (
+                ["source", "new", "--name", "n", "--file", str(rows)],
+                {"id": "s", "name": "n"}),
+            "/library/collections": (
+                ["library", "create-collection", "Revenue", *lib],
+                {"id": "c", "name": "Revenue", "library_id": "lib_1"}),
+        }
+        wrong = []
+        for url, (args, answer) in cases.items():
+            route = respx.post(f"{CLI_BASE}{url}").respond(201, json=answer)
+            for flags, expected in (
+                (["--workspace", "finance"], b"workspace_fin"), ([], None),
+            ):
+                globals_ = [*_GLOBAL, *(["-w", "repo_default"] if flags else [])]
+                result = runner.invoke(main_app, [*globals_, *args, *flags])
+                if result.exit_code:
+                    wrong.append(f"{url} {flags}: exit {result.exit_code}")
+                    continue
+                request = route.calls.last.request
+                body = request.content
+                ok = expected in body if expected else b"workspace" not in body
+                header = request.headers.get("X-Querri-Workspace")
+                if not ok or header != (expected.decode() if expected else None):
+                    wrong.append(f"{url} {flags}: header={header} body={body!r}")
+        assert not wrong, wrong
+
 
 class TestSwitchOrgClearsScope:
     def test_switch_org_clears_workspace_and_project(

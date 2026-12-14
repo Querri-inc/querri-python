@@ -46,6 +46,7 @@ class Views:
         name: str | None = None,
         sql_definition: str | None = None,
         description: str | None = None,
+        workspace_id: str | None = None,
     ) -> dict[str, Any]:
         """Create a new SQL-defined view.
 
@@ -56,6 +57,8 @@ class Views:
             name: Display name for the view.
             sql_definition: SQL query that defines the view.
             description: Optional description.
+            workspace_id: Workspace to create it in. Defaults to the client's
+                active workspace, else your private one.
 
         Returns:
             Dict with view details including uuid, name, sql_definition.
@@ -67,6 +70,8 @@ class Views:
             payload["sql_definition"] = sql_definition
         if description is not None:
             payload["description"] = description
+        if workspace_id:
+            payload["workspace_id"] = workspace_id
         resp = self._http.post("/views", json=payload)
         return resp.json()  # type: ignore[no-any-return]
 
@@ -318,6 +323,7 @@ class AsyncViews:
         name: str | None = None,
         sql_definition: str | None = None,
         description: str | None = None,
+        workspace_id: str | None = None,
     ) -> dict[str, Any]:
         """Create a new SQL-defined view.
 
@@ -328,6 +334,8 @@ class AsyncViews:
             name: Display name for the view.
             sql_definition: SQL query that defines the view.
             description: Optional description.
+            workspace_id: Workspace to create it in. Defaults to the client's
+                active workspace, else your private one.
 
         Returns:
             Dict with view details including uuid, name, sql_definition.
@@ -339,6 +347,8 @@ class AsyncViews:
             payload["sql_definition"] = sql_definition
         if description is not None:
             payload["description"] = description
+        if workspace_id:
+            payload["workspace_id"] = workspace_id
         resp = await self._http.post("/views", json=payload)
         return resp.json()  # type: ignore[no-any-return]
 

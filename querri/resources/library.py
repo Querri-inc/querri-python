@@ -687,6 +687,7 @@ class Library:
         name: str | None = None,
         summary: str | None = None,
         instructions: str | None = None,
+        workspace_id: str | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Stream a headless view build INTO ``collection_id``. Yields parsed
         SSE event dicts (inner Views-agent progress frames, then a terminal
@@ -704,6 +705,7 @@ class Library:
             body["summary"] = summary
         if instructions is not None:
             body["instructions"] = instructions
+        _workspace_body(body, workspace_id)
         yield from self._stream(f"/library/collections/{collection_id}/views", body)
 
     def build_view(
@@ -715,6 +717,7 @@ class Library:
         name: str | None = None,
         summary: str | None = None,
         instructions: str | None = None,
+        workspace_id: str | None = None,
     ) -> dict[str, Any]:
         """Build a view and drain the stream to its terminal result. Returns the
         ``data-view-built`` payload (``view_uuid`` / ``status`` /
@@ -729,6 +732,7 @@ class Library:
             name=name,
             summary=summary,
             instructions=instructions,
+            workspace_id=workspace_id,
         ):
             if ev.get("type") == "data-view-built":
                 result = ev.get("data", {}) or {}
@@ -1332,6 +1336,7 @@ class AsyncLibrary:
         name: str | None = None,
         summary: str | None = None,
         instructions: str | None = None,
+        workspace_id: str | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Async parallel of :meth:`Library.build_view_stream`."""
         if not source_node_ids:
@@ -1345,6 +1350,7 @@ class AsyncLibrary:
             body["summary"] = summary
         if instructions is not None:
             body["instructions"] = instructions
+        _workspace_body(body, workspace_id)
         async for event in self._stream(
             f"/library/collections/{collection_id}/views", body
         ):
@@ -1359,6 +1365,7 @@ class AsyncLibrary:
         name: str | None = None,
         summary: str | None = None,
         instructions: str | None = None,
+        workspace_id: str | None = None,
     ) -> dict[str, Any]:
         """Async parallel of :meth:`Library.build_view`."""
         result: dict[str, Any] = {}
@@ -1369,6 +1376,7 @@ class AsyncLibrary:
             name=name,
             summary=summary,
             instructions=instructions,
+            workspace_id=workspace_id,
         ):
             if ev.get("type") == "data-view-built":
                 result = ev.get("data", {}) or {}
