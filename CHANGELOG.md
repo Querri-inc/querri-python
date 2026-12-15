@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.4.0 (2026-12-14)
 
 ### Added
 
@@ -18,6 +18,13 @@
 - The CLI's create commands send the active workspace in the request, so one
   you cannot create in is an error. It used to be dropped, and the item
   landed in your personal workspace.
+
+## 2.3.0 (2026-11-03)
+
+### Added
+
+- The `/v1` admin surface in the SDK and CLI: workspaces, settings, flags,
+  sharing to a workspace, and Library move, facts and fact kinds.
 
 ## 2.2.0 (2026-10-31)
 
