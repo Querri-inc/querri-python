@@ -26,6 +26,8 @@ import typer
 
 from querri.cli._context import _get_profile, _save_profile, get_client
 from querri.cli._output import (
+    YES_OPTION,
+    confirm_or_exit,
     handle_api_error,
     print_error,
     print_id,
@@ -375,6 +377,7 @@ def add_member(
         None, "--to", help="Workspace (default: active)."
     ),
     role: str = typer.Option("member", "--role", help="member | creator | admin."),
+    yes: bool = YES_OPTION,
 ) -> None:
     """Add someone to a workspace."""
     obj = ctx.ensure_object(dict)
@@ -389,6 +392,9 @@ def add_member(
             print_error(f"No workspace matches {ws_id!r}.")
             raise typer.Exit(code=1)
         ws_id = str(found["id"])
+    confirm_or_exit(
+        ctx, f"Give user {user_id} {role} access to workspace {ws_id}?", yes=yes
+    )
     try:
         payload = client.workspaces.add_member(ws_id, user_id, role=role)
     except Exception as exc:

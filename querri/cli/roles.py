@@ -13,6 +13,7 @@ import typer
 from querri.cli._context import get_client
 from querri.cli._output import (
     EXIT_ERROR,
+    confirm_or_exit,
     handle_api_error,
     print_error,
     print_id,
@@ -342,9 +343,7 @@ def delete_role(
 ) -> None:
     """Delete a custom role."""
     obj = ctx.ensure_object(dict)
-    if not yes and not typer.confirm(f"Delete role {ref}?", default=False):
-        print_error("Aborted.")
-        raise typer.Exit(code=EXIT_ERROR)
+    confirm_or_exit(ctx, f"Delete role {ref}? This cannot be undone.", yes=yes)
     client = get_client(ctx)
     try:
         resp = client.roles.delete(ref, reassign_to=reassign_to)

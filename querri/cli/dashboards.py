@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import sys
 import time
+from typing import Any
 
 import typer
 
+from querri._outcome import CUT_OFF, DONE, FAILED, PARTIAL, Outcome
+from querri.cli._agent import end_command
 from querri.cli._context import get_client
 from querri.cli._output import (
     handle_api_error,
@@ -20,7 +23,10 @@ from querri.cli._output import (
 
 dashboards_app = typer.Typer(
     name="dashboards",
-    help="Manage dashboards — create, view, and refresh.",
+    help=(
+        "Manage dashboards — list, view, rename and refresh. To make one, ask "
+        "the agent: querri library chat \"build a dashboard of ...\"."
+    ),
     no_args_is_help=True,
 )
 
@@ -101,43 +107,6 @@ def get_dashboard(
         )
 
 
-@dashboards_app.command("new")
-def new_dashboard(
-    ctx: typer.Context,
-    name: str | None = typer.Option(None, "--name", "-n", help="Dashboard name."),
-    description: str | None = typer.Option(
-        None, "--description", "-d", help="Description."
-    ),
-) -> None:
-    """Create a new dashboard."""
-    if not name:
-        if sys.stdin.isatty():
-            name = input("Dashboard name: ").strip()
-            if not name:
-                print_error("Dashboard name is required.")
-                raise typer.Exit(code=1)
-        else:
-            print_error(
-                "Missing required option --name."
-                " Usage: querri dashboard new"
-                " --name NAME [--description DESCRIPTION]"
-            )
-            raise typer.Exit(code=1)
-    obj = ctx.ensure_object(dict)
-    client = get_client(ctx)
-    try:
-        dashboard = client.dashboards.create(name=name, description=description)
-    except Exception as exc:
-        raise typer.Exit(code=handle_api_error(exc, is_json=obj.get("json"))) from None
-
-    if obj.get("json"):
-        print_json(dashboard)
-    elif obj.get("quiet"):
-        print_id(dashboard.id)
-    else:
-        print_success(f"Created dashboard {dashboard.id}")
-
-
 @dashboards_app.command("update")
 def update_dashboard(
     ctx: typer.Context,
@@ -175,38 +144,6 @@ def update_dashboard(
         print_success(f"Updated dashboard {dashboard_id}")
 
 
-@dashboards_app.command("delete")
-def delete_dashboard(
-    ctx: typer.Context,
-    dashboard_id: str | None = typer.Argument(None, help="Dashboard ID."),
-) -> None:
-    """Delete a dashboard."""
-    if not dashboard_id:
-        if sys.stdin.isatty():
-            dashboard_id = input("Dashboard ID: ").strip()
-            if not dashboard_id:
-                print_error("Dashboard ID is required.")
-                raise typer.Exit(code=1)
-        else:
-            print_error(
-                "Missing required argument DASHBOARD_ID."
-                " Usage: querri dashboard delete"
-                " DASHBOARD_ID"
-            )
-            raise typer.Exit(code=1)
-    obj = ctx.ensure_object(dict)
-    client = get_client(ctx)
-    try:
-        client.dashboards.delete(dashboard_id)
-    except Exception as exc:
-        raise typer.Exit(code=handle_api_error(exc, is_json=obj.get("json"))) from None
-
-    if obj.get("json"):
-        print_json({"id": dashboard_id, "deleted": True})
-    else:
-        print_success(f"Deleted dashboard {dashboard_id}")
-
-
 @dashboards_app.command("refresh")
 def refresh_dashboard(
     ctx: typer.Context,
@@ -215,7 +152,11 @@ def refresh_dashboard(
         False, "--wait", "-w", help="Block until refresh completes."
     ),
 ) -> None:
-    """Trigger a dashboard refresh."""
+    """Trigger a dashboard refresh.
+
+    With ``--wait``, exits 0 only when every project behind it ran: 1 when none
+    did, 13 when some did not.
+    """
     if not dashboard_id:
         if sys.stdin.isatty():
             dashboard_id = input("Dashboard ID: ").strip()
@@ -248,15 +189,49 @@ def refresh_dashboard(
                 code=handle_api_error(exc, is_json=obj.get("json"))
             ) from None
 
-        if obj.get("json"):
-            print_json(status)
-        else:
+        outcome, failed = _refresh_outcome(client, dashboard_id, status.status)
+        if outcome.done and not obj.get("json"):
             print_success(f"Dashboard refresh completed: {status.status}")
+        end_command(
+            outcome,
+            is_json=bool(obj.get("json")),
+            payload={**status.model_dump(mode="json"), "failed_projects": failed},
+        )
     else:
         if obj.get("json"):
             print_json(result)
         else:
             print_success(f"Dashboard refresh started (status: {result.status})")
+
+
+def _refresh_outcome(
+    client: Any, dashboard_id: str, status: str
+) -> tuple[Outcome, list[str]]:
+    """How a refresh ended, and the projects that failed.
+
+    The refresh reads ``complete`` once nothing is running, whether or not the
+    projects worked, so each project behind the dashboard is asked.
+    """
+    if status not in ("complete", "idle"):
+        return Outcome(CUT_OFF, f"The refresh stopped as {status!r}."), []
+    try:
+        widgets = client.dashboards.get(dashboard_id).widgets or []
+        projects = sorted({
+            str(w["project_id"]) for w in widgets if w.get("project_id")
+        })
+        states = {p: client.projects.run_status(p).status for p in projects}
+    except Exception as exc:  # noqa: BLE001 — not knowing is not success
+        return Outcome(
+            CUT_OFF, f"The refresh ended, but its result could not be read: {exc}"
+        ), []
+    failed = [p for p, s in states.items() if s not in ("complete", "completed")]
+    if failed:
+        return Outcome(
+            PARTIAL if len(failed) < len(projects) else FAILED,
+            f"{len(failed)} of {len(projects)} projects did not finish: "
+            f"{', '.join(failed)}",
+        ), failed
+    return Outcome(DONE), []
 
 
 @dashboards_app.command("refresh-status")

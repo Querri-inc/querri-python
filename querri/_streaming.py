@@ -3,10 +3,9 @@
 Parses both Vercel AI SDK v1 format (``0:text``, ``e:error``, ``d:done``)
 and v2 SSE format (``event: text-delta``, ``data: {...}``).
 
-v2 event types handled in v0.2.0 (must-parse):
-  text-delta, tool-output-available, file, error, finish, terminate, [DONE]
-
-Unknown event types are silently ignored for forward compatibility.
+Every frame is also fed to :class:`~querri._outcome.TurnReader`, which decides
+how the turn ended (:attr:`ChatStream.outcome`). Unknown event types pass through
+with their raw data.
 """
 
 from __future__ import annotations
@@ -20,6 +19,7 @@ from typing import Any
 import httpx
 
 from ._exceptions import StreamCancelledError, StreamError, StreamTimeoutError
+from ._outcome import CUT_OFF, FAILED, Outcome, TurnReader, v1_finish_reason
 
 logger = logging.getLogger("querri")
 
@@ -38,10 +38,11 @@ class ChatStreamEvent:
     - ``text-delta``: ``text`` contains the chunk.
     - ``reasoning-delta``: ``reasoning_text`` contains reasoning chunk.
     - ``reasoning-start`` / ``reasoning-end``: reasoning lifecycle markers.
+    - ``tool-input-available``: ``tool_name`` and ``tool_data`` (its input).
     - ``tool-output-available``: ``tool_name`` and ``tool_data``.
     - ``file``: ``file_url`` and ``media_type``.
     - ``error``: ``error`` message.
-    - ``finish``: ``usage`` dict with credits/tokens.
+    - ``finish``: ``finish_reason``, and ``usage`` when the server sends it.
     - ``status-update``: ``text`` has the message, ``raw_data`` has the JSON.
     - ``terminate``: ``terminate_reason`` and ``terminate_message``.
     - Unknown types: ``raw_data`` contains the unparsed data string.
@@ -57,6 +58,7 @@ class ChatStreamEvent:
     step_result: dict[str, Any] | None = None
     error: str | None = None
     usage: dict[str, Any] | None = None
+    finish_reason: str | None = None
     terminate_reason: str | None = None
     terminate_message: str | None = None
     raw_data: str | None = None
@@ -115,6 +117,14 @@ def _parse_json_safe(data: str) -> dict[str, Any] | None:
         return None
 
 
+def _error_message(parsed: dict[str, Any] | None, data: str) -> str:
+    """The sentence of an ``error`` frame, whichever field carries it."""
+    for key in ("errorText", "message", "error"):
+        if parsed and parsed.get(key):
+            return str(parsed[key])
+    return data
+
+
 def _build_event(event_type: str, data: str) -> ChatStreamEvent:
     """Build a ChatStreamEvent from an event type and data payload."""
     parsed = _parse_json_safe(data)
@@ -151,7 +161,7 @@ def _build_event(event_type: str, data: str) -> ChatStreamEvent:
             )
 
         case "error":
-            err_msg = parsed.get("message", data) if parsed else data
+            err_msg = _error_message(parsed, data)
             return ChatStreamEvent(event_type=event_type, error=err_msg, raw_data=data)
 
         case "finish":
@@ -227,7 +237,12 @@ def _build_event_from_json(data: str) -> ChatStreamEvent | None:
         case "tool-call-delta":
             return None  # Intermediate tool output, skip
         case "tool-input-available":
-            return None  # Plan input, skip
+            return ChatStreamEvent(
+                event_type="tool-input-available",
+                tool_name=parsed.get("toolName"),
+                tool_data=parsed.get("input"),
+                raw_data=data,
+            )
         case "tool-output-available":
             output = parsed.get("output") or {}
             # Check for step-result subtype
@@ -278,13 +293,14 @@ def _build_event_from_json(data: str) -> ChatStreamEvent | None:
         case "finish" | "done":
             return ChatStreamEvent(
                 event_type="finish",
+                finish_reason=parsed.get("finishReason"),
                 usage=parsed.get("usage"),
                 raw_data=data,
             )
         case "error":
             return ChatStreamEvent(
                 event_type="error",
-                error=parsed.get("message", parsed.get("error", data)),
+                error=_error_message(parsed, data),
                 raw_data=data,
             )
         case "terminate":
@@ -301,28 +317,12 @@ def _build_event_from_json(data: str) -> ChatStreamEvent | None:
 
 
 # ---------------------------------------------------------------------------
-# Synchronous stream
+# What both streams share
 # ---------------------------------------------------------------------------
 
 
-class ChatStream:
-    """Synchronous iterator over SSE chat response chunks.
-
-    Supports both v1 (text-only) and v2 (typed events) iteration:
-
-    v1 (backward-compatible)::
-
-        for chunk in stream:
-            print(chunk, end="", flush=True)
-
-    v2 (typed events)::
-
-        for event in stream.events():
-            if event.event_type == "text-delta":
-                print(event.text, end="")
-            elif event.event_type == "terminate":
-                print(f"Stream closed: {event.terminate_reason}")
-    """
+class _StreamState:
+    """Everything about a stream that does not depend on how lines are read."""
 
     def __init__(self, response: httpx.Response) -> None:
         """Wrap an httpx streaming response for SSE chunk parsing.
@@ -332,6 +332,9 @@ class ChatStream:
         self._response = response
         self._text_chunks: list[str] = []
         self._events: list[ChatStreamEvent] = []
+        self._reader = TurnReader(step_errors=True)
+        self._event_type: str | None = None
+        self._v1_error: str | None = None
         self._done = False
         self._cancelled = False
         self._consumed = False
@@ -342,144 +345,208 @@ class ChatStream:
         """Server-assigned message ID from the ``x-message-id`` response header."""
         return self._message_id
 
+    @property
+    def outcome(self) -> Outcome:
+        """How the turn ended. Read it after the stream is consumed.
+
+        ``outcome.status`` is ``done``, ``failed``, ``cut_off``, ``needs_answer``,
+        ``needs_approval``, ``working`` or ``partial``.
+        """
+        return self._reader.outcome()
+
+    @property
+    def loaded(self) -> bool:
+        """Whether this turn finished loading the sources it was given."""
+        return self._reader.loaded
+
+    def _raise_unless_whole(self) -> None:
+        """Text that is not the whole answer is never returned as if it were."""
+        if self._cancelled:
+            return
+        outcome = self.outcome
+        if outcome.status in (FAILED, CUT_OFF):
+            raise StreamError(outcome.message)
+
+    def _signal_cancel(self) -> None:
+        """Signal-safe cancel: set the flag and close, but do NOT raise.
+
+        Safe to call from signal handlers (e.g. SIGINT). The iteration loop
+        checks ``self._cancelled`` and exits cleanly. Closes synchronously even
+        on the async stream, because signal handlers cannot be async.
+        """
+        self._cancelled = True
+        self._response.close()
+
+    def _broken(self, exc: httpx.TransportError) -> StreamError:
+        """The typed error for a connection that failed mid-stream."""
+        if isinstance(exc, httpx.ReadTimeout):
+            error: StreamError = StreamTimeoutError(
+                "Stream timed out waiting for data"
+            )
+        else:
+            error = StreamError(f"The connection dropped before the end: {exc}")
+        self._reader.lost(str(error))
+        return error
+
+    def _read_line(self, line: str) -> ChatStreamEvent | None:
+        """Parse one line, feed the turn reader, and return its event if any."""
+        if line.startswith(": stream-stale"):
+            self._reader.feed({"type": "stream-stale"})
+            return None
+        parsed = _parse_sse_line(line)
+        if parsed is None:
+            return None
+        prefix, data = parsed
+        event = self._event_for(prefix, data)
+        if event is not None:
+            self._events.append(event)
+            if event.event_type == "text-delta" and event.text:
+                self._text_chunks.append(event.text)
+        return event
+
+    def _event_for(self, prefix: str, data: str) -> ChatStreamEvent | None:
+        # Status-update from an SSE comment
+        if prefix == "status-update":
+            status = _parse_json_safe(data)
+            if not status:
+                return None
+            return ChatStreamEvent(
+                event_type="status-update", raw_data=data, text=status.get("message")
+            )
+
+        # v2 SSE: "event: <type>" followed by "data: <payload>"
+        if prefix == "event":
+            self._event_type = data.strip()
+            return None
+        if prefix == "data" and self._event_type:
+            event_type, self._event_type = self._event_type, None
+            frame = _parse_json_safe(data) or {}
+            if event_type == "finish":
+                # This older format never named a reason.
+                frame.setdefault("finishReason", "stop")
+            event = _build_event(event_type, data)
+            if event_type == "error":
+                frame.setdefault("errorText", event.error)
+            self._reader.feed({**frame, "type": event_type})
+            return event
+
+        # JSON SSE: "data: {"type": "...", ...}" (no preceding event: line)
+        if prefix == "data" and data.startswith("{"):
+            json_frame = _parse_json_safe(data)
+            if json_frame is not None:
+                self._reader.feed(json_frame)
+            return self._named(_build_event_from_json(data), json_frame)
+
+        # "data: [DONE]": end of stream
+        if prefix == "data" and data.strip() == "[DONE]":
+            self._done = True
+            return None
+
+        # v1 prefix format
+        if prefix == "0":
+            text = _unquote_text(data)
+            self._reader.feed({"type": "text-delta", "delta": text})
+            return ChatStreamEvent(event_type="text-delta", text=text)
+        if prefix == "e":
+            self._reader.feed({"type": "error", "errorText": data})
+            self._v1_error = data
+            return ChatStreamEvent(event_type="error", error=data, raw_data=data)
+        if prefix == "d":
+            self._reader.feed(
+                {"type": "finish", "finishReason": v1_finish_reason(data)}
+            )
+            self._done = True
+            return ChatStreamEvent(event_type="[DONE]")
+        return None
+
+    def _named(
+        self, event: ChatStreamEvent | None, frame: dict[str, Any] | None
+    ) -> ChatStreamEvent | None:
+        """A tool result names its call by id only; look the tool's name up."""
+        if event is None or event.event_type != "tool-output-available":
+            return event
+        frame = frame or {}
+        call = self._reader.tools.get(str(frame.get("toolCallId") or ""))
+        if call and call[0] and not frame.get("toolName"):
+            event.tool_name = call[0]
+        return event
+
+
+# ---------------------------------------------------------------------------
+# Synchronous stream
+# ---------------------------------------------------------------------------
+
+
+class ChatStream(_StreamState):
+    """Synchronous iterator over SSE chat response chunks.
+
+    Text only::
+
+        for chunk in stream:
+            print(chunk, end="", flush=True)
+
+    Typed events::
+
+        for event in stream.events():
+            if event.event_type == "text-delta":
+                print(event.text, end="")
+        if not stream.outcome.done:
+            print(stream.outcome.status, stream.outcome.message)
+
+    Iterating text (and :meth:`text`) raises ``StreamError`` when the turn failed
+    or was cut off, so a partial answer is never taken for a whole one.
+    """
+
     def __iter__(self) -> Iterator[str]:
-        """Iterate text chunks (backward-compatible v1 API)."""
-        try:
-            for line in self._response.iter_lines():
-                if self._cancelled:
-                    break
+        """Iterate text chunks.
 
-                parsed = _parse_sse_line(line)
-                if parsed is None:
-                    continue
-
-                prefix, data = parsed
-
-                if prefix == "0":
-                    text = _unquote_text(data)
-                    self._text_chunks.append(text)
-                    yield text
-
-                elif prefix == "e":
-                    raise StreamError(f"Stream error: {data}")
-
-                elif prefix == "d":
-                    self._done = True
-                    break
-
-        except httpx.ReadTimeout as exc:
-            raise StreamTimeoutError("Stream timed out waiting for data") from exc
-        finally:
-            self._consumed = True
-            self._response.close()
+        Raises:
+            StreamError: The turn failed, or ended before its end.
+        """
+        for event in self.events():
+            if event.event_type == "text-delta" and event.text:
+                yield event.text
+        self._raise_unless_whole()
 
     def events(self) -> Iterator[ChatStreamEvent]:
-        """Iterate typed events (v2 API).
+        """Iterate typed events.
 
         Yields ``ChatStreamEvent`` objects for each SSE event. Handles:
         - v1 prefix format (``0:``, ``e:``, ``d:``)
         - v2 SSE format (``event: text-delta`` / ``data: {...}``)
         - JSON SSE format (``data: {"type": "...", ...}``)
-        """
-        current_event_type: str | None = None
 
+        A failed turn yields an ``error`` event and ends; read
+        :attr:`outcome` for how it ended.
+        """
         try:
             for line in self._response.iter_lines():
                 if self._cancelled:
                     break
-
-                parsed = _parse_sse_line(line)
-                if parsed is None:
-                    continue
-
-                prefix, data = parsed
-
-                # Status-update from SSE comment
-                if prefix == "status-update":
-                    parsed_su = _parse_json_safe(data)
-                    if parsed_su:
-                        event = ChatStreamEvent(
-                            event_type="status-update",
-                            raw_data=data,
-                            text=parsed_su.get("message"),
-                        )
-                        self._events.append(event)
-                        yield event
-                    continue
-
-                # v2 SSE: "event: <type>" followed by "data: <payload>"
-                if prefix == "event":
-                    current_event_type = data.strip()
-                    continue
-
-                if prefix == "data" and current_event_type:
-                    event = _build_event(current_event_type, data)
-                    self._events.append(event)
-                    if event.event_type == "text-delta" and event.text:
-                        self._text_chunks.append(event.text)
-                    current_event_type = None
+                event = self._read_line(line)
+                if event is not None:
                     yield event
-                    continue
-
-                # JSON SSE: "data: {"type": "...", ...}" (no preceding event: line)
-                if prefix == "data" and data.startswith("{"):
-                    json_event = _build_event_from_json(data)
-                    if json_event is not None:
-                        self._events.append(json_event)
-                        if json_event.event_type == "text-delta" and json_event.text:
-                            self._text_chunks.append(json_event.text)
-                        yield json_event
-                    continue
-
-                # "data: [DONE]" — end of stream
-                if prefix == "data" and data.strip() == "[DONE]":
-                    self._done = True
+                if self._v1_error is not None:
+                    raise StreamError(f"Stream error: {self._v1_error}")
+                if self._done:
                     break
-
-                # v1 prefix format fallback
-                if prefix == "0":
-                    text = _unquote_text(data)
-                    event = ChatStreamEvent(event_type="text-delta", text=text)
-                    self._text_chunks.append(text)
-                    self._events.append(event)
-                    yield event
-
-                elif prefix == "e":
-                    event = ChatStreamEvent(
-                        event_type="error", error=data, raw_data=data
-                    )
-                    self._events.append(event)
-                    yield event
-                    raise StreamError(f"Stream error: {data}")
-
-                elif prefix == "d":
-                    event = ChatStreamEvent(event_type="[DONE]")
-                    self._events.append(event)
-                    self._done = True
-                    yield event
-                    break
-
-        except httpx.ReadTimeout as exc:
-            raise StreamTimeoutError("Stream timed out waiting for data") from exc
+        except httpx.TransportError as exc:
+            raise self._broken(exc) from exc
         finally:
             self._consumed = True
             self._response.close()
 
     def text(self) -> str:
-        """Consume the entire stream and return the full text."""
-        if not self._text_chunks and not self._consumed:
-            for _ in self:
-                pass
-        return "".join(self._text_chunks)
+        """Consume the entire stream and return the full text.
 
-    def _signal_cancel(self) -> None:
-        """Signal-safe cancel — set flag and close, but do NOT raise.
-
-        Safe to call from signal handlers (e.g. SIGINT). The iteration loop
-        checks ``self._cancelled`` and exits cleanly.
+        Raises:
+            StreamError: The turn failed, or ended before its end.
         """
-        self._cancelled = True
-        self._response.close()
+        if not self._consumed:
+            for _ in self.events():
+                pass
+        self._raise_unless_whole()
+        return "".join(self._text_chunks)
 
     def cancel(self) -> None:
         """Cancel the stream (user-callable path).
@@ -496,162 +563,70 @@ class ChatStream:
 # ---------------------------------------------------------------------------
 
 
-class AsyncChatStream:
+class AsyncChatStream(_StreamState):
     """Asynchronous iterator over SSE chat response chunks.
 
-    Supports both v1 (text-only) and v2 (typed events) iteration:
-
-    v1::
+    Text only::
 
         async for chunk in stream:
             print(chunk, end="", flush=True)
 
-    v2::
+    Typed events::
 
         async for event in stream.events():
             if event.event_type == "text-delta":
                 print(event.text, end="")
+        if not stream.outcome.done:
+            print(stream.outcome.status, stream.outcome.message)
+
+    Iterating text (and :meth:`text`) raises ``StreamError`` when the turn failed
+    or was cut off, so a partial answer is never taken for a whole one.
     """
 
-    def __init__(self, response: httpx.Response) -> None:
-        """Wrap an httpx streaming response for SSE chunk parsing.
-
-        Extracts ``x-message-id`` from response headers for message correlation.
-        """
-        self._response = response
-        self._text_chunks: list[str] = []
-        self._events: list[ChatStreamEvent] = []
-        self._done = False
-        self._cancelled = False
-        self._consumed = False
-        self._message_id: str | None = response.headers.get("x-message-id")
-
-    @property
-    def message_id(self) -> str | None:
-        """Server-assigned message ID from the ``x-message-id`` response header."""
-        return self._message_id
-
     async def __aiter__(self) -> AsyncIterator[str]:
-        """Iterate text chunks (backward-compatible v1 API)."""
-        try:
-            async for line in self._response.aiter_lines():
-                if self._cancelled:
-                    break
+        """Iterate text chunks.
 
-                parsed = _parse_sse_line(line)
-                if parsed is None:
-                    continue
-
-                prefix, data = parsed
-
-                if prefix == "0":
-                    text = _unquote_text(data)
-                    self._text_chunks.append(text)
-                    yield text
-
-                elif prefix == "e":
-                    raise StreamError(f"Stream error: {data}")
-
-                elif prefix == "d":
-                    self._done = True
-                    break
-
-        except httpx.ReadTimeout as exc:
-            raise StreamTimeoutError("Stream timed out waiting for data") from exc
-        finally:
-            self._consumed = True
-            await self._response.aclose()
+        Raises:
+            StreamError: The turn failed, or ended before its end.
+        """
+        async for event in self.events():
+            if event.event_type == "text-delta" and event.text:
+                yield event.text
+        self._raise_unless_whole()
 
     async def events(self) -> AsyncIterator[ChatStreamEvent]:
-        """Iterate typed events (v2 API).
+        """Iterate typed events. See :meth:`ChatStream.events`.
 
         Yields ``ChatStreamEvent`` objects for each SSE event.
         """
-        current_event_type: str | None = None
-
         try:
             async for line in self._response.aiter_lines():
                 if self._cancelled:
                     break
-
-                parsed = _parse_sse_line(line)
-                if parsed is None:
-                    continue
-
-                prefix, data = parsed
-
-                if prefix == "event":
-                    current_event_type = data.strip()
-                    continue
-
-                if prefix == "data" and current_event_type:
-                    event = _build_event(current_event_type, data)
-                    self._events.append(event)
-                    if event.event_type == "text-delta" and event.text:
-                        self._text_chunks.append(event.text)
-                    current_event_type = None
+                event = self._read_line(line)
+                if event is not None:
                     yield event
-                    continue
-
-                # JSON SSE: "data: {"type": "...", ...}"
-                if prefix == "data" and data.startswith("{"):
-                    json_event = _build_event_from_json(data)
-                    if json_event is not None:
-                        self._events.append(json_event)
-                        if json_event.event_type == "text-delta" and json_event.text:
-                            self._text_chunks.append(json_event.text)
-                        yield json_event
-                    continue
-
-                # "data: [DONE]" — end of stream
-                if prefix == "data" and data.strip() == "[DONE]":
-                    self._done = True
+                if self._v1_error is not None:
+                    raise StreamError(f"Stream error: {self._v1_error}")
+                if self._done:
                     break
-
-                # v1 prefix format fallback
-                if prefix == "0":
-                    text = _unquote_text(data)
-                    event = ChatStreamEvent(event_type="text-delta", text=text)
-                    self._text_chunks.append(text)
-                    self._events.append(event)
-                    yield event
-
-                elif prefix == "e":
-                    event = ChatStreamEvent(
-                        event_type="error", error=data, raw_data=data
-                    )
-                    self._events.append(event)
-                    yield event
-                    raise StreamError(f"Stream error: {data}")
-
-                elif prefix == "d":
-                    event = ChatStreamEvent(event_type="[DONE]")
-                    self._events.append(event)
-                    self._done = True
-                    yield event
-                    break
-
-        except httpx.ReadTimeout as exc:
-            raise StreamTimeoutError("Stream timed out waiting for data") from exc
+        except httpx.TransportError as exc:
+            raise self._broken(exc) from exc
         finally:
             self._consumed = True
             await self._response.aclose()
 
     async def text(self) -> str:
-        """Consume the entire stream and return the full text."""
-        if not self._text_chunks and not self._consumed:
-            async for _ in self:
-                pass
-        return "".join(self._text_chunks)
+        """Consume the entire stream and return the full text.
 
-    def _signal_cancel(self) -> None:
-        """Signal-safe cancel — set flag and close, but do NOT raise.
-
-        Note: uses synchronous close even on the async stream because signal
-        handlers cannot be async. The httpx response handles this gracefully.
+        Raises:
+            StreamError: The turn failed, or ended before its end.
         """
-        self._cancelled = True
-        self._response.close()
+        if not self._consumed:
+            async for _ in self.events():
+                pass
+        self._raise_unless_whole()
+        return "".join(self._text_chunks)
 
     async def cancel(self) -> None:
         """Cancel the stream and close the response.

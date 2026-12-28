@@ -258,12 +258,16 @@ class TestPrintJsonError:
                 env=ENV,
             )
 
-        assert result.exit_code == 1
+        # The run goes on: "still working" is neither success nor failure.
+        assert result.exit_code == 12
         assert _json_out(result) == {
+            "id": "p1",
+            "status": "running",
+            "is_running": True,
             "error": "timeout",
             "message": "Run did not complete within 0s",
-            "code": 1,
-            "exit_code": 1,
+            "outcome": "working",
+            "exit_code": 12,
         }
 
     def test_no_project(self) -> None:
@@ -354,7 +358,7 @@ class TestOwnEmitters:
         }
 
     def test_view_run_timeout(self) -> None:
-        """2.1.0 printed ``{"error": "<message>"}`` here — no message/code."""
+        """``error`` stays the sentence 2.1.0 printed; the build goes on."""
         with respx.mock:
             respx.post(f"{API}/views/run").mock(
                 return_value=httpx.Response(
@@ -372,11 +376,15 @@ class TestOwnEmitters:
                 env=ENV,
             )
 
-        assert result.exit_code == 1
+        message = (
+            "View run run_1 did not finish within 0.0s (last status='running')."
+        )
+        assert result.exit_code == 12
         assert _json_out(result) == {
-            "error": "View run run_1 did not finish within 0.0s "
-            "(last status='running').",
-            "exit_code": 1,
+            "error": message,
+            "message": message,
+            "outcome": "working",
+            "exit_code": 12,
         }
 
     def test_auth_switch_org_single_org(self) -> None:

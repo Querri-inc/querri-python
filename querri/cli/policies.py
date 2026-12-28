@@ -9,6 +9,8 @@ import typer
 
 from querri.cli._context import get_client
 from querri.cli._output import (
+    YES_OPTION,
+    confirm_or_exit,
     handle_api_error,
     print_detail,
     print_error,
@@ -219,6 +221,7 @@ def update_policy(
 def delete_policy(
     ctx: typer.Context,
     policy_id: str | None = typer.Argument(default=None, help="Policy ID."),
+    yes: bool = YES_OPTION,
 ) -> None:
     """Delete an access policy."""
     if not policy_id:
@@ -234,6 +237,11 @@ def delete_policy(
             )
             raise typer.Exit(code=1)
     obj = ctx.ensure_object(dict)
+    confirm_or_exit(
+        ctx,
+        f"Delete policy {policy_id}? The people it limits may see more data.",
+        yes=yes,
+    )
     client = get_client(ctx)
     try:
         client.policies.delete(policy_id)
@@ -301,6 +309,7 @@ def remove_user(
     ctx: typer.Context,
     policy_id: str | None = typer.Argument(default=None, help="Policy ID."),
     user_id: str | None = typer.Argument(default=None, help="User ID to remove."),
+    yes: bool = YES_OPTION,
 ) -> None:
     """Remove a user from an access policy."""
     if not policy_id:
@@ -330,6 +339,11 @@ def remove_user(
             )
             raise typer.Exit(code=1)
     obj = ctx.ensure_object(dict)
+    confirm_or_exit(
+        ctx,
+        f"Remove user {user_id} from policy {policy_id}? They may see more data.",
+        yes=yes,
+    )
     client = get_client(ctx)
     try:
         client.policies.remove_user(policy_id, user_id)

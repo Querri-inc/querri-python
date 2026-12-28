@@ -45,7 +45,7 @@ querri --json project list    # correct
 **Fix:**
 ```bash
 querri project select "My Project"           # select by name
-querri --project <uuid> chat -p "..."        # or pass explicitly
+querri --project <uuid> project chat -m "..."   # or pass explicitly
 ```
 
 ---
@@ -76,15 +76,40 @@ themselves when the server says it expired.
 
 ---
 
-## `library chat` stops at a question / "Sí" didn't approve it
+## `library chat` exits 10: it asked a question
 
-The Librarian asked you to choose (a choice card). It approves only when the
-next message is the option's exact label. Answer with the number or label:
+The agent ended on a choice. Send the option's label, or your own words, as the
+next message in the same chat:
 
 ```bash
-querri library chat "<same message>" --answer 1
-querri library chat "Build the view"            # or send the label itself
+querri library chat "Build the view"
 ```
+
+## `library chat` exits 11: the chat waits for a yes
+
+The agent wants to act and refuses other messages until a person decides. The output
+shows the action and a link to the chat in Querri, where it is approved. To drop it
+instead:
+
+```bash
+querri library chat --chat-id <chat_id> --cancel
+```
+
+## An agent command exits 12: still working
+
+The work goes on in the background. Read it with `querri library job <chat_id>`
+(add `--wait`), `querri project run-status` or `querri dashboard refresh-status`.
+Starting it again would do it twice.
+
+## "The server did not answer this POST in time" (`no_answer`)
+
+The request was sent and may have been carried out, so the CLI does not send it
+again. Check whether it happened (list the item, or open the chat) before you repeat it.
+
+## A delete, share or key command does nothing in a script
+
+`confirmation_required`: it asks first, and there is no terminal to ask in. Pass
+`--yes`. A piped `y` does not count.
 
 ## `No active library for this organization`
 
@@ -113,7 +138,7 @@ querri auth login
 
 ## File upload succeeds but source data not available immediately
 
-File processing (column detection, row count, indexing) is async. After upload, `file get <id>` may show `columns: null` briefly. Wait a few seconds and retry, or proceed — `project add-source` will trigger ingestion regardless.
+File processing (column detection, row count, indexing) is async. Upload with `--wait`, or run `querri source ready --wait` before you query. Or proceed — `project add-source` will trigger ingestion regardless.
 
 ---
 
@@ -121,7 +146,7 @@ File processing (column detection, row count, indexing) is async. After upload, 
 
 Enable debug logging for all SSE stream events:
 ```bash
-querri chat -p "..." --debug
+querri project chat -m "..." --debug
 tail -f ~/.querri/debug.log
 ```
 
@@ -155,8 +180,7 @@ querri view update <view_id> --sql "SELECT ... FROM {source:<csv_source_id>} ...
 querri view run --view-ids <view_id>
 ```
 Confirm a source is materialized first: `querri --json source describe <id>` should show a non-null
-`row_count` and non-empty `columns`. (`source sync` to force materialization is **not** available via
-the public API — it returns 501.)
+`row_count` and non-empty `columns`.
 
 ---
 
@@ -177,9 +201,7 @@ Remember: view SQL uses `FROM {source:UUID}` tokens, **not** plain table names a
 
 ---
 
-## `dashboard new` / `dashboard delete` / `source sync` return HTTP 501 not_implemented
+## `No such command` for `dashboard new`, `dashboard delete`, `source sync`, `share source list` or `share source remove`
 
-These three operations are not yet bridged to the public API (tracked gaps, not permanent). Use the
-Querri **web app** to create/delete dashboards or pin charts. From the CLI, dashboards support only
-`list`, `get`, `update` (name/description), `refresh`, and `refresh-status`. A Querri project's
-"Data Flow" view already shows all its charts, so it can serve as a lightweight dashboard substitute.
+Removed in 2.5.0: the server never supported them. Ask the agent for a dashboard
+(`querri library chat "build a dashboard of ..."`), and do the rest in the Querri app.

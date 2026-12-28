@@ -445,7 +445,8 @@ class TestRolesCli:
         assert sent[0] == expected
 
     @respx.mock
-    def test_delete_confirms(self) -> None:
+    def test_delete_confirms(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("querri.cli._output.has_terminal", lambda: True)
         route = respx.delete(f"{CLI_BASE}/roles/ev-datapro").mock(
             return_value=httpx.Response(200, json={"deleted": "ev-datapro"})
         )

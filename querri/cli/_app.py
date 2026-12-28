@@ -202,6 +202,7 @@ def _global_options(
     ctx.obj["quiet"] = quiet
     ctx.obj["verbose"] = verbose
     ctx.obj["interactive"] = is_interactive
+    ctx.obj["no_input"] = interactive is False
 
 
 # ---------------------------------------------------------------------------

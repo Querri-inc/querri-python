@@ -8,6 +8,8 @@ import typer
 
 from querri.cli._context import _resolve_workspace, get_client
 from querri.cli._output import (
+    YES_OPTION,
+    confirm_or_exit,
     handle_api_error,
     print_error,
     print_json,
@@ -73,6 +75,8 @@ def _share_with_workspace(
     resource_id: str,
     workspace: str,
     permission_or_relation: str,
+    *,
+    yes: bool,
 ) -> None:
     """Share one item with a workspace; ``view``/``edit`` map to the
     workspace grant's ``viewer``/``editor``."""
@@ -81,6 +85,12 @@ def _share_with_workspace(
     workspace_id = _resolve_workspace(client, workspace, obj)
     relation = _RELATION_BY_PERMISSION.get(
         permission_or_relation, permission_or_relation
+    )
+    confirm_or_exit(
+        ctx,
+        f"Give everyone in {workspace_id} {relation} access to "
+        f"{resource_type} {resource_id}?",
+        yes=yes,
     )
     try:
         result = client.sharing.share_workspace(
@@ -116,6 +126,7 @@ def add_project_share(
         "-w",
         help="Share with a whole workspace (id, slug or name) instead of a user.",
     ),
+    yes: bool = YES_OPTION,
 ) -> None:
     """Share a project with a user."""
     project_id = _resolve_arg(
@@ -125,13 +136,20 @@ def add_project_share(
         "querri share project add PROJECT_ID --user-id USER_ID",
     )
     if workspace:
-        _share_with_workspace(ctx, "project", project_id, workspace, permission)
+        _share_with_workspace(
+            ctx, "project", project_id, workspace, permission, yes=yes
+        )
         return
     user_id = _resolve_arg(
         user_id,
         "USER_ID",
         "User ID: ",
         "querri share project add PROJECT_ID --user-id USER_ID",
+    )
+    confirm_or_exit(
+        ctx,
+        f"Give user {user_id} {permission} access to project {project_id}?",
+        yes=yes,
     )
     obj = ctx.ensure_object(dict)
     client = get_client(ctx)
@@ -228,6 +246,7 @@ def add_dashboard_share(
         "-w",
         help="Share with a whole workspace (id, slug or name) instead of a user.",
     ),
+    yes: bool = YES_OPTION,
 ) -> None:
     """Share a dashboard with a user."""
     dashboard_id = _resolve_arg(
@@ -237,13 +256,20 @@ def add_dashboard_share(
         "querri share dashboard add DASHBOARD_ID --user-id USER_ID",
     )
     if workspace:
-        _share_with_workspace(ctx, "dashboard", dashboard_id, workspace, permission)
+        _share_with_workspace(
+            ctx, "dashboard", dashboard_id, workspace, permission, yes=yes
+        )
         return
     user_id = _resolve_arg(
         user_id,
         "USER_ID",
         "User ID: ",
         "querri share dashboard add DASHBOARD_ID --user-id USER_ID",
+    )
+    confirm_or_exit(
+        ctx,
+        f"Give user {user_id} {permission} access to dashboard {dashboard_id}?",
+        yes=yes,
     )
     obj = ctx.ensure_object(dict)
     client = get_client(ctx)
@@ -344,6 +370,7 @@ def add_source_share(
         "-w",
         help="Share with a whole workspace (id, slug or name) instead of a user.",
     ),
+    yes: bool = YES_OPTION,
 ) -> None:
     """Share a data source with a user."""
     source_id = _resolve_arg(
@@ -353,13 +380,18 @@ def add_source_share(
         "querri share source add SOURCE_ID --user-id USER_ID",
     )
     if workspace:
-        _share_with_workspace(ctx, "source", source_id, workspace, permission)
+        _share_with_workspace(
+            ctx, "source", source_id, workspace, permission, yes=yes
+        )
         return
     user_id = _resolve_arg(
         user_id,
         "USER_ID",
         "User ID: ",
         "querri share source add SOURCE_ID --user-id USER_ID",
+    )
+    confirm_or_exit(
+        ctx, f"Give user {user_id} {permission} access to source {source_id}?", yes=yes
     )
     obj = ctx.ensure_object(dict)
     client = get_client(ctx)
@@ -378,69 +410,6 @@ def add_source_share(
         print_success(f"Shared source {source_id} with user {user_id} ({permission})")
 
 
-@share_source_app.command("remove")
-def remove_source_share(
-    ctx: typer.Context,
-    source_id: str | None = typer.Argument(None, help="Source ID."),
-    user_id: str | None = typer.Argument(None, help="User ID to remove."),
-) -> None:
-    """Revoke a user's access to a data source."""
-    source_id = _resolve_arg(
-        source_id,
-        "SOURCE_ID",
-        "Source ID: ",
-        "querri share source remove SOURCE_ID USER_ID",
-    )
-    user_id = _resolve_arg(
-        user_id,
-        "USER_ID",
-        "User ID: ",
-        "querri share source remove SOURCE_ID USER_ID",
-    )
-    obj = ctx.ensure_object(dict)
-    client = get_client(ctx)
-    try:
-        client._http.delete(f"/sources/{source_id}/shares/{user_id}")
-    except Exception as exc:
-        raise typer.Exit(code=handle_api_error(exc, is_json=obj.get("json"))) from None
-
-    if obj.get("json"):
-        print_json({"source_id": source_id, "user_id": user_id, "revoked": True})
-    else:
-        print_success(f"Revoked access to source {source_id} for user {user_id}")
-
-
-@share_source_app.command("list")
-def list_source_shares(
-    ctx: typer.Context,
-    source_id: str | None = typer.Argument(None, help="Source ID."),
-) -> None:
-    """List users who have access to a data source."""
-    source_id = _resolve_arg(
-        source_id,
-        "SOURCE_ID",
-        "Source ID: ",
-        "querri share source list SOURCE_ID",
-    )
-    obj = ctx.ensure_object(dict)
-    client = get_client(ctx)
-    try:
-        resp = client._http.get(f"/sources/{source_id}/shares")
-        body = resp.json()
-        items = body.get("data", [])
-    except Exception as exc:
-        raise typer.Exit(code=handle_api_error(exc, is_json=obj.get("json"))) from None
-
-    if obj.get("json"):
-        print_json(items)
-    else:
-        print_table(
-            items,
-            [("user_id", "User ID"), ("permission", "Permission")],
-            ctx=ctx,
-        )
-
-
 @share_source_app.command("org")
 def org_source_share(
     ctx: typer.Context,
@@ -453,6 +422,7 @@ def org_source_share(
         "--enabled/--disable",
         help="Enable (default) or disable org-wide sharing.",
     ),
+    yes: bool = YES_OPTION,
 ) -> None:
     """Enable or disable org-wide sharing for a data source."""
     source_id = _resolve_arg(
@@ -461,6 +431,13 @@ def org_source_share(
         "Source ID: ",
         "querri share source org SOURCE_ID",
     )
+    if enabled:
+        confirm_or_exit(
+            ctx,
+            f"Give everyone in the organization {permission} access to "
+            f"source {source_id}?",
+            yes=yes,
+        )
     obj = ctx.ensure_object(dict)
     client = get_client(ctx)
     try:
@@ -494,10 +471,11 @@ def add_workspace_share(
     relation: str = typer.Option(
         "viewer", "--relation", "-r", help="viewer (default) or editor."
     ),
+    yes: bool = YES_OPTION,
 ) -> None:
     """Share an item with every member of a workspace. It stays homed where it
     is; the server says which types it can share."""
-    _share_with_workspace(ctx, resource_type, resource_id, to, relation)
+    _share_with_workspace(ctx, resource_type, resource_id, to, relation, yes=yes)
 
 
 @share_workspace_app.command("remove")

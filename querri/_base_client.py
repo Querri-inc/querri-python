@@ -73,6 +73,28 @@ def _should_retry(status: int, method: str) -> bool:
     return status in _RETRYABLE_STATUSES and method.upper() in _IDEMPOTENT_METHODS
 
 
+def _safe_to_resend(exc: httpx.HTTPError, method: str) -> bool:
+    """Can a request whose connection failed be sent again?
+
+    One that never reached the server can. One that timed out after it was sent
+    may have been carried out, so only a repeatable method is sent again: a second
+    POST could run, and be charged for, the same work twice.
+    """
+    never_sent = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+    return isinstance(exc, never_sent) or method.upper() in _IDEMPOTENT_METHODS
+
+
+def _no_answer(exc: httpx.HTTPError, method: str) -> APIError:
+    """The error for a request that timed out and must not be sent again."""
+    return APIError(
+        f"The server did not answer this {method.upper()} in time, so it is not "
+        "known whether it was carried out. It was not sent again: check before "
+        f"you repeat it. ({type(exc).__name__})",
+        status=0,
+        code="no_answer",
+    )
+
+
 def _backoff_delay(attempt: int, retry_after: float | None = None) -> float:
     """Exponential backoff with jitter.
 
@@ -325,6 +347,8 @@ class SyncHTTPClient:
                 )
 
             except (httpx.ConnectError, httpx.TimeoutException) as exc:
+                if not _safe_to_resend(exc, method):
+                    raise _no_answer(exc, method) from exc
                 last_exc = exc
                 if attempt < max_retries:
                     delay = _backoff_delay(attempt)
@@ -489,6 +513,8 @@ class AsyncHTTPClient:
                 )
 
             except (httpx.ConnectError, httpx.TimeoutException) as exc:
+                if not _safe_to_resend(exc, method):
+                    raise _no_answer(exc, method) from exc
                 last_exc = exc
                 if attempt < max_retries:
                     delay = _backoff_delay(attempt)
