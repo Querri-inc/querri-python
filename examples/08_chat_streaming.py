@@ -4,6 +4,7 @@ Demonstrates:
 - Creating a chat on a project
 - Streaming a response token by token
 - Getting the full response text with .text()
+- Checking how the turn ended with .outcome
 - Listing and deleting chats
 
 Prerequisites:
@@ -52,6 +53,10 @@ def main():
         for chunk in stream:
             print(chunk, end="", flush=True)
         print("\n")
+
+        # A turn can end without being finished, e.g. on a question for you.
+        if not stream.outcome.done:
+            print(f"  {stream.outcome.status}: {stream.outcome.message}\n")
 
         # Send another message and get the full text at once
         print("=== Full text response ===")

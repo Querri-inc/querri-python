@@ -725,6 +725,9 @@ create(*, name: str, description: str | None = None) -> Dashboard
 dashboard = client.dashboards.create(name="Sales Overview")
 ```
 
+The server does not support this yet and answers 501 `not_implemented`. Make the
+dashboard in Querri, or ask the Library agent for it with `client.library.chat()`.
+
 #### `client.dashboards.get()`
 
 ```python
@@ -769,6 +772,9 @@ delete(dashboard_id: str) -> None
 ```python
 client.dashboards.delete("dash_abc123")
 ```
+
+The server does not support this yet and answers 501 `not_implemented`. Delete the
+dashboard in Querri.
 
 #### `client.dashboards.refresh()`
 
@@ -954,9 +960,25 @@ stream = client.projects.chats.stream(
 for chunk in stream:
     print(chunk, end="", flush=True)
 
-# Or get full text at once
+# Or, instead of iterating, get the full text at once
 text = stream.text()
 ```
+
+Both raise `StreamError` when the turn failed or was cut off, so text you get
+without an error is the whole answer. The text that arrived before the error has
+already been yielded.
+
+A turn can also end without being finished. `stream.outcome` says how it ended:
+
+```python
+if not stream.outcome.done:
+    print(stream.outcome.status, stream.outcome.message)
+```
+
+`status` is `done`, `failed`, `cut_off`, `needs_answer`, `needs_approval`,
+`working` or `partial`. `needs_answer` carries the question in
+`outcome.choices` when the agent offered options; send the answer as the next
+message in the same chat.
 
 #### `client.projects.chats.cancel()`
 
@@ -1062,6 +1084,9 @@ sync(source_id: str) -> dict
 ```python
 client.sources.sync("src_abc123")
 ```
+
+The server does not support this yet, so the call raises an `APIError`. Sync the
+source in Querri.
 
 #### `client.sources.create_data_source()`
 
@@ -1811,7 +1836,8 @@ The SDK automatically retries failed requests under these conditions:
 
 - **429 (Rate Limited)**: Always retried, regardless of HTTP method.
 - **500, 502, 503 (Server Errors)**: Retried only for idempotent methods (`GET`, `PUT`, `DELETE`, `HEAD`, `OPTIONS`).
-- **Connection errors and timeouts**: Retried only for idempotent methods.
+- **Connection errors** (the request never reached the server): Always retried.
+- **Timeouts after the request was sent**: Retried only for idempotent methods. A `POST` or `PATCH` raises `APIError` with `code="no_answer"` instead: the server may have carried it out, so check before you repeat it.
 
 Retry delays use exponential backoff starting at 1 second (2^attempt), with random jitter (0–0.5s), capped at 30 seconds. The `Retry-After` header is respected when present.
 

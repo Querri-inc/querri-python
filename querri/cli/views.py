@@ -6,8 +6,19 @@ import json
 import sys
 from typing import Any
 
+import httpx
 import typer
 
+from querri._outcome import (
+    DONE,
+    FAILED,
+    NEEDS_ANSWER,
+    PARTIAL,
+    WORKING,
+    Outcome,
+    TurnReader,
+)
+from querri.cli._agent import end_command
 from querri.cli._context import (
     WORKSPACE_OPTION,
     get_client,
@@ -15,6 +26,8 @@ from querri.cli._context import (
     workspace_kwarg,
 )
 from querri.cli._output import (
+    YES_OPTION,
+    confirm_or_exit,
     handle_api_error,
     print_detail,
     print_error,
@@ -112,18 +125,31 @@ def new_view(
 
         # Run the authoring agent
         try:
-            stream = client.views.chat(view_id, message=prompt)
-            if obj.get("json"):
-                _collect_sse_stream(stream)
-            else:
-                _print_sse_stream(stream)
+            turn, outcome = _view_turn(
+                client, view_id, prompt, is_json=bool(obj.get("json"))
+            )
+            if outcome.done and not turn["view_changed"]:
+                view = client.views.get(view_id)
+                if not (view.get("sql_definition") or view.get("polars_script")):
+                    # It answered without writing a query, so there is no table yet.
+                    outcome = Outcome(
+                        NEEDS_ANSWER,
+                        "The View has no query yet. Reply with "
+                        f"'querri view chat {view_id} -m \"...\"'.",
+                    )
         except Exception as exc:
-            print_error(f"Agent error: {exc}")
             print(
                 f"\nView UUID: {view_id} (draft — use 'querri view chat' to continue)",
                 file=sys.stderr,
             )
-            raise typer.Exit(code=1) from None
+            raise typer.Exit(
+                code=handle_api_error(exc, is_json=obj.get("json"))
+            ) from None
+        if not outcome.done:
+            end_command(
+                outcome, is_json=bool(obj.get("json")),
+                payload={**turn, "id": view_id, "name": name or ""},
+            )
 
         # Auto-generate name + description unless user already supplied a name
         generated_name = name or ""
@@ -143,9 +169,12 @@ def new_view(
                 print(f"\n  (metadata generation failed: {exc})", file=sys.stderr)
 
         if obj.get("json"):
-            print_json(
-                {"id": view_id, "name": generated_name, "description": generated_desc}
-            )
+            end_command(outcome, is_json=True, payload={
+                **turn,
+                "id": view_id,
+                "name": generated_name,
+                "description": generated_desc,
+            })
         elif obj.get("quiet"):
             print_id(view_id)
         else:
@@ -288,6 +317,7 @@ def update_view(
 def delete_view(
     ctx: typer.Context,
     view_id: str | None = typer.Argument(default=None, help="View ID."),
+    yes: bool = YES_OPTION,
 ) -> None:
     """Delete a view."""
     if view_id is None:
@@ -300,6 +330,9 @@ def delete_view(
             )
             raise typer.Exit(code=1)
     obj = ctx.ensure_object(dict)
+    confirm_or_exit(
+        ctx, f"Delete view {view_id} and its data? This cannot be undone.", yes=yes
+    )
     client = get_client(ctx)
     try:
         client.views.delete(view_id)
@@ -337,8 +370,9 @@ def run_views(
     Omit --view-ids to materialize the full DAG. The server returns 202 with
     a ``run_id`` immediately; this command then polls the status endpoint
     until the run reaches a terminal state (``completed`` | ``partial`` |
-    ``failed``) and prints a summary. Pass ``--no-wait`` to get the run_id
-    and exit.
+    ``failed``) and prints a summary. Exits 0 only when every view was built: 13
+    when some failed, 1 when it failed, 12 when it is still going at --timeout.
+    Pass ``--no-wait`` to get the run_id and exit.
     """
     obj = ctx.ensure_object(dict)
     client = get_client(ctx)
@@ -369,21 +403,20 @@ def run_views(
                 on_progress=_progress,
             )
     except TimeoutError as exc:
-        if is_json:
-            # The 2.1.0 shape, plus exit_code (the --json error contract).
-            print_json({"error": str(exc), "exit_code": 1})
-        else:
-            print_error(str(exc))
-        raise typer.Exit(code=1) from None
+        # The build goes on without us.
+        end_command(
+            Outcome(WORKING, str(exc)), is_json=bool(is_json),
+            payload={"error": str(exc)},
+        )
+        return
     except Exception as exc:
         raise typer.Exit(code=handle_api_error(exc, is_json=is_json)) from None
 
-    if is_json:
-        print_json(result)
-        return
-
     status = result.get("status", "?")
-    if no_wait or status not in ("completed", "partial", "failed"):
+    if no_wait:
+        if is_json:
+            print_json(result)
+            return
         print_success(f"View materialization queued ({status})")
         if result.get("run_id"):
             print(f"  Run ID: {result['run_id']}", file=sys.stderr)
@@ -391,25 +424,26 @@ def run_views(
 
     succeeded = result.get("succeeded") or []
     failed = result.get("failed") or []
+    counts = f"{len(succeeded)} succeeded, {len(failed)} failed"
     if status == "completed":
-        print_success(
-            f"View materialization completed — {len(succeeded)} view(s)"
-        )
+        outcome = Outcome(DONE)
     elif status == "partial":
-        print_success(
-            f"View materialization partial — "
-            f"{len(succeeded)} succeeded, {len(failed)} failed"
+        outcome = Outcome(PARTIAL, f"View materialization partial — {counts}")
+    elif status == "failed":
+        why = result.get("error")
+        outcome = Outcome(
+            FAILED, f"View materialization failed{': ' + why if why else ''}"
         )
+    else:
+        outcome = Outcome(WORKING, f"View materialization is {status}.")
+    if not is_json:
+        if outcome.done:
+            print_success(
+                f"View materialization completed — {len(succeeded)} view(s)"
+            )
         for vid in failed:
             print(f"  ✗ {vid}", file=sys.stderr)
-    else:  # failed
-        err = result.get("error")
-        print_error(
-            f"View materialization failed{': ' + err if err else ''}"
-        )
-        for vid in failed:
-            print(f"  ✗ {vid}", file=sys.stderr)
-        raise typer.Exit(code=1)
+    end_command(outcome, is_json=bool(is_json), payload=result)
 
 
 @view_app.command("run-status")
@@ -510,88 +544,95 @@ def _iter_sse_events(stream: Any) -> Any:
         yield event
 
 
-def _print_sse_stream(stream: Any) -> None:
-    """Parse VercelStream v2 SSE data and print text + tool activity to terminal."""
-    for event in _iter_sse_events(stream):
-        event_type = event.get("type", "")
+def _print_view_event(event: dict[str, Any]) -> None:
+    """Print one frame of the View agent's stream: text, then tool activity."""
+    event_type = event.get("type", "")
 
-        if event_type == "text-delta":
-            sys.stdout.write(event.get("delta", ""))
-            sys.stdout.flush()
-        elif event_type == "tool-input-available":
-            tool_name = event.get("toolName", "?")
-            print(f"\n  ⚡ {tool_name}", file=sys.stderr, end="", flush=True)
-        elif event_type == "tool-output-available":
-            output = event.get("output", {})
-            if "error" in output:
-                print(f" → error: {output['error']}", file=sys.stderr, flush=True)
-            elif output.get("materialized"):
-                rows = output.get("rows", "?")
-                print(f" → materialized ✓ ({rows} rows)", file=sys.stderr, flush=True)
-            elif output.get("saved"):
-                print(" → saved ✓", file=sys.stderr, flush=True)
-            elif output.get("status") == "ok" and "total_rows" in output:
-                print(
-                    f" → {output['total_rows']} rows, "
-                    f"{len(output.get('columns', []))} cols",
-                    file=sys.stderr,
-                    flush=True,
-                )
-            elif "sources" in output:
-                print(
-                    f" → {len(output['sources'])} sources found",
-                    file=sys.stderr,
-                    flush=True,
-                )
-            elif output.get("status") == "awaiting_user_choice":
-                # Choices were presented in the text stream
-                print("", file=sys.stderr, flush=True)
-            else:
-                print(" → done", file=sys.stderr, flush=True)
-        elif event_type == "data-view_sources_selected":
-            # The authoring agent reports which source(s) the view will scan.
-            # Surface them so you can confirm it picked the right one (it can
-            # pick the wrong source, and the UUID is otherwise only visible by
-            # reading the saved view's sql_definition).
-            srcs = event.get("data", {}).get("sources", [])
-            if srcs:
-                labels = ", ".join(
-                    f"{s.get('name', '?')} ({str(s.get('uuid', ''))[:8]})"
-                    for s in srcs
-                )
-                print(
-                    f"\n  📎 View scans source(s): {labels}",
-                    file=sys.stderr,
-                    flush=True,
-                )
-        elif event_type == "finish":
-            print("", flush=True)  # Final newline
+    if event_type == "text-delta":
+        sys.stdout.write(event.get("delta", ""))
+        sys.stdout.flush()
+    elif event_type == "tool-input-available":
+        tool_name = event.get("toolName", "?")
+        print(f"\n  ⚡ {tool_name}", file=sys.stderr, end="", flush=True)
+    elif event_type == "tool-output-available":
+        output = event.get("output", {})
+        if "error" in output:
+            print(f" → error: {output['error']}", file=sys.stderr, flush=True)
+        elif output.get("materialized"):
+            rows = output.get("rows", "?")
+            print(f" → materialized ✓ ({rows} rows)", file=sys.stderr, flush=True)
+        elif output.get("saved"):
+            print(" → saved ✓", file=sys.stderr, flush=True)
+        elif output.get("status") == "ok" and "total_rows" in output:
+            print(
+                f" → {output['total_rows']} rows, "
+                f"{len(output.get('columns', []))} cols",
+                file=sys.stderr,
+                flush=True,
+            )
+        elif "sources" in output:
+            print(
+                f" → {len(output['sources'])} sources found",
+                file=sys.stderr,
+                flush=True,
+            )
+        elif output.get("status") == "awaiting_user_choice":
+            # Choices were presented in the text stream
+            print("", file=sys.stderr, flush=True)
+        else:
+            print(" → done", file=sys.stderr, flush=True)
+    elif event_type == "data-view_sources_selected":
+        # The authoring agent reports which source(s) the view will scan.
+        # Surface them so you can confirm it picked the right one (it can
+        # pick the wrong source, and the UUID is otherwise only visible by
+        # reading the saved view's sql_definition).
+        srcs = event.get("data", {}).get("sources", [])
+        if srcs:
+            labels = ", ".join(
+                f"{s.get('name', '?')} ({str(s.get('uuid', ''))[:8]})"
+                for s in srcs
+            )
+            print(
+                f"\n  📎 View scans source(s): {labels}",
+                file=sys.stderr,
+                flush=True,
+            )
+    elif event_type == "finish":
+        print("", flush=True)  # Final newline
 
 
-def _collect_sse_stream(stream: Any) -> dict[str, Any]:
-    """Buffer a view agent SSE stream and return a JSON-friendly result dict."""
+def _view_turn(
+    client: Any, view_id: str, message: str, *, is_json: bool
+) -> tuple[dict[str, Any], Outcome]:
+    """Run one turn with the View agent: what it said and did, and how it ended."""
+    reader = TurnReader(change_tool="update_view")
     text_parts: list[str] = []
     tool_calls: list[dict[str, Any]] = []
-    sources_selected: list[dict[str, Any]] = []
-
-    for event in _iter_sse_events(stream):
-        event_type = event.get("type", "")
-
-        if event_type == "text-delta":
-            text_parts.append(event.get("delta", ""))
-        elif event_type == "tool-output-available":
-            tool_calls.append({
-                "tool_name": event.get("toolName", ""),
-                "output": event.get("output", {}),
-            })
-        elif event_type == "data-view_sources_selected":
-            sources_selected = event.get("data", {}).get("sources", [])
-
-    return {
+    sources: list[dict[str, Any]] = []
+    try:
+        for event in _iter_sse_events(client.views.chat(view_id, message=message)):
+            reader.feed(event)
+            if not is_json:
+                _print_view_event(event)
+            event_type = event.get("type", "")
+            if event_type == "text-delta":
+                text_parts.append(event.get("delta", ""))
+            elif event_type == "tool-output-available":
+                call = reader.tools.get(str(event.get("toolCallId") or ""), ("", {}))
+                tool_calls.append(
+                    {"tool_name": call[0], "output": event.get("output", {})}
+                )
+            elif event_type == "data-view_sources_selected":
+                sources = event.get("data", {}).get("sources", [])
+    except httpx.TransportError as exc:
+        reader.lost(f"The connection dropped before the end: {exc}")
+    turn = {
         "text": "".join(text_parts),
         "tool_calls": tool_calls,
-        "sources_selected": sources_selected,
+        "sources_selected": sources,
+        "view_changed": (reader.change or {}).get("status") == "updated",
     }
+    return turn, reader.outcome()
 
 
 @view_app.command("chat")
@@ -602,7 +643,11 @@ def chat_with_view(
         None, "--message", "-m", help="Message for the view agent."
     ),
 ) -> None:
-    """Chat with the view authoring agent to create or refine SQL.
+    """Ask about a view's data, or have its agent create or change its SQL.
+
+    Exits 0 when the question was answered or the change was made, 1 when the
+    change failed, 10 when it waits for your reply. ``--json`` prints the view
+    with the agent's ``text``, ``view_changed`` and ``outcome``.
 
     Examples:
         querri view chat <UUID> -m "join customers with orders by customer_id"
@@ -634,13 +679,9 @@ def chat_with_view(
     client = get_client(ctx)
 
     try:
-        stream = client.views.chat(view_id, message=message)
-        if is_json:
-            _collect_sse_stream(stream)
-            # Fetch the updated view and output it as JSON
-            updated = client.views.get(view_id)
-            print_json(updated)
-        else:
-            _print_sse_stream(stream)
+        turn, outcome = _view_turn(client, view_id, message, is_json=bool(is_json))
+        # The View as it is now, beside what the agent said about it.
+        payload = {**client.views.get(view_id), **turn} if is_json else turn
     except Exception as exc:
         raise typer.Exit(code=handle_api_error(exc, is_json=is_json)) from None
+    end_command(outcome, is_json=bool(is_json), payload=payload)

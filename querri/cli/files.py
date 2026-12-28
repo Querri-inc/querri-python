@@ -20,6 +20,8 @@ if TYPE_CHECKING:
     from querri._client import Querri
     from querri.types.file import File
 from querri.cli._output import (
+    YES_OPTION,
+    confirm_or_exit,
     handle_api_error,
     print_detail,
     print_error,
@@ -298,6 +300,7 @@ def _wait_for_uploads(
 def delete_file(
     ctx: typer.Context,
     file_id: str | None = typer.Argument(default=None, help="File ID."),
+    yes: bool = YES_OPTION,
 ) -> None:
     """Delete a file."""
     if file_id is None:
@@ -313,6 +316,9 @@ def delete_file(
             )
             raise typer.Exit(code=1)
     obj = ctx.ensure_object(dict)
+    confirm_or_exit(
+        ctx, f"Delete file {file_id} and its data? This cannot be undone.", yes=yes
+    )
     client = get_client(ctx)
     try:
         client.files.delete(file_id)

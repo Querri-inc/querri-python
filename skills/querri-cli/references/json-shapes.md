@@ -1,5 +1,65 @@
 # Querri CLI — JSON Output Shapes
 
+## How agent work ended
+
+`library chat`, `library job`, `library view-build`, `project chat`, `chat stream`,
+`project add-source`, `project run --wait`, `view chat`, `view new --prompt`,
+`view run` and `dashboard refresh --wait` add these to their own fields:
+
+```json
+{
+  "outcome": "needs_approval",   // done | failed | needs_answer | needs_approval | working | partial | cut_off
+  "exit_code": 11,               // 0 | 1 | 10 | 11 | 12 | 13 | 14, in the same order
+  "message": "...",              // why it is not done; absent when done
+  "error": "credit_refused",     // failed and cut_off: a short reason
+  "choices": { "question": "...", "options": [ { "label": "..." } ] },   // needs_answer, when there are options
+  "approvals": [ /* see library chat */ ],
+  "job": { /* see library job */ }
+}
+```
+
+`library ask` keeps its own `outcome` (the server's word for how it answered). Read
+`exit_code`, `declined` and `status` (`done`, `partial`, `blocked`) there.
+
+## `querri library chat`
+
+```json
+{
+  "chat_id": "<chat_id>",
+  "chat_url": "https://app.querri.com/home?chat=<chat_id>",   // where a person approves
+  "narrative": "<everything the agent wrote>",
+  "assistant_message": "<its last message only>",
+  "tool_calls": [ { "name": "...", "input": {}, "result": {}, "duration_ms": 0 } ],
+  "approvals": [
+    {
+      "tool_call_id": "toolu_...",
+      "tool_name": "record_fact",
+      "plan": { "title": "...", "summary": "...", "effects": ["..."], "reversible": "...", "warnings": [] }
+    }
+  ],
+  "outcome": "needs_approval",
+  "exit_code": 11
+}
+```
+
+With `--answer`, `{"chat_id", "turns": [<turn>, ...]}` plus the outcome fields.
+
+## `querri library job`
+
+```json
+{
+  "chat_id": "<chat_id>",
+  "chat_url": "...",
+  "job": {
+    "live": true,                 // still going
+    "awaiting_start": false,      // a plan a person starts in Querri
+    "steps": [ { "kind": "build", "status": "running", "outputs": [ { "type": "...", "id": "..." } ] } ]
+  },
+  "outcome": "working",
+  "exit_code": 12
+}
+```
+
 ## `querri whoami`
 
 ```json
@@ -64,12 +124,15 @@ Same as upload response but with `columns` and `row_count` populated after proce
 {
   "source_id": "03ad2983-8d75-4b47-9a0f-8f8773f9d911",
   "project_id": "81f5238e-df93-4441-a858-3419bbe55d1f",
-  "status": "added",
-  "response": "<agent's summary text of the loaded dataset>"
+  "chat_id": "<chat_id>",
+  "status": "added",          // or "not_added"
+  "response": "<agent's summary text of the loaded dataset>",
+  "outcome": "done",
+  "exit_code": 0
 }
 ```
 
-## `querri chat` (non-streaming response)
+## `querri project chat` / `querri chat stream`
 
 ```json
 {
@@ -85,7 +148,12 @@ Same as upload response but with `columns` and `row_count` populated after proce
     }
   ],
   "files": [],
-  "reasoning": "<internal reasoning trace, if --reasoning flag used>"
+  "reasoning": "<internal reasoning trace, if --reasoning flag used>",
+  "project_id": "<project_id>",
+  "chat_id": "<chat_id>",
+  "project_url": "https://app.querri.com/project/<project_id>",
+  "outcome": "done",
+  "exit_code": 0
 }
 ```
 
@@ -193,7 +261,8 @@ Every error prints one object on stdout — the CLI 2.1.0 shape plus
 
 Other errors: `{"error": "<kind>", "message": "...", "code": <exit code>,
 "exit_code": <exit code>}` (plus `hint` for missing credentials).
-`querri view run` timing out prints `{"error": "<message>", "exit_code": 1}`;
+`querri view run` timing out prints `{"error": "<message>", "message": "<message>",
+"outcome": "working", "exit_code": 12}`: the build goes on;
 `querri auth switch-org` with one org prints `{"error": "single_org",
 "message": "...", "exit_code": 1}`.
 
@@ -229,9 +298,13 @@ Note: the SQL field is `sql_definition` (not `sql`), and the referenced sources 
   "failed": [],
   "started_at": "...",
   "finished_at": "...",
-  "error": null
+  "error": null,
+  "outcome": "done",
+  "exit_code": 0
 }
 ```
+
+`outcome` and `exit_code` follow: `completed` 0, `partial` 13, `failed` 1, still going 12.
 
 A `failed` run often returns `error: null` — the real reason (e.g. `Source '<uuid>' has not been
 materialized (no QDF attached)`) surfaces in `view preview`'s error body instead.

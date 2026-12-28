@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import os
-import signal
 import sys
 
 import typer
 
 from querri.cli._context import _get_profile, get_client, resolve_project_id
 from querri.cli._output import (
-    EXIT_SUCCESS,
+    YES_OPTION,
+    confirm_or_exit,
     handle_api_error,
     print_error,
     print_id,
@@ -202,6 +202,7 @@ def delete_chat(
         None, help="Project ID (default: active project)."
     ),
     chat_id: str | None = typer.Argument(None, help="Chat ID (default: active chat)."),
+    yes: bool = YES_OPTION,
 ) -> None:
     """Delete a chat from a project."""
     project_id = _resolve_project(ctx, project_id)
@@ -209,6 +210,7 @@ def delete_chat(
     obj = ctx.ensure_object(dict)
     is_json = obj.get("json", False)
 
+    confirm_or_exit(ctx, f"Delete chat {chat_id}? This cannot be undone.", yes=yes)
     try:
         client = get_client(ctx)
         client.projects.chats.delete(project_id, chat_id)
@@ -243,6 +245,8 @@ def cancel_chat(
 
     if is_json:
         print_json(result)
+    elif not result.cancelled:
+        print_error("Nothing was running in this chat.")
     elif not obj.get("quiet"):
         print_success("Chat stream cancelled.")
 
@@ -263,7 +267,9 @@ def stream_chat(
         "-u",
         help="User ID (or set QUERRI_USER_ID env var).",
     ),
-    model: str | None = typer.Option(None, "--model", help="Model selection."),
+    model: str | None = typer.Option(
+        None, "--model", help="Ignored by the server."
+    ),
     reasoning: bool = typer.Option(False, "--reasoning", help="Show reasoning traces."),
 ) -> None:
     """Send a message and stream the AI response.
@@ -271,6 +277,8 @@ def stream_chat(
     In interactive mode, renders markdown with Rich Live display.
     In --json mode, accumulates the full response and outputs structured JSON.
     In non-TTY mode, outputs plain text.
+
+    Exits like ``querri project chat``: 0 only when the work is done.
     """
     project_id = _resolve_project(ctx, project_id)
     chat_id = _resolve_chat(ctx, chat_id)
@@ -308,51 +316,14 @@ def stream_chat(
     except Exception as exc:
         raise typer.Exit(code=handle_api_error(exc, is_json=is_json)) from None
 
-    # Set up Ctrl+C handler for clean cancellation
-    cancelled = False
+    from querri.cli.chat import run_chat_turn
 
-    def _sigint_handler(signum: int, frame: object) -> None:
-        nonlocal cancelled
-        cancelled = True
-        stream._signal_cancel()
-
-    old_handler = signal.signal(signal.SIGINT, _sigint_handler)
-
-    try:
-        if is_json:
-            _stream_json(stream)
-        elif is_interactive:
-            _stream_rich(stream, show_reasoning=reasoning)
-        else:
-            _stream_plain(stream, show_reasoning=reasoning)
-    except Exception as exc:
-        if not cancelled:
-            raise typer.Exit(code=handle_api_error(exc, is_json=is_json)) from None
-    finally:
-        signal.signal(signal.SIGINT, old_handler)
-
-    if cancelled:
-        print_error("Stream cancelled.")
-        raise typer.Exit(code=EXIT_SUCCESS)
-
-
-def _stream_plain(stream: object, *, show_reasoning: bool = False) -> None:
-    """Stream text to stdout without formatting — delegates to chat module."""
-    from querri.cli.chat import _stream_plain as _chat_stream_plain
-
-    _chat_stream_plain(stream, show_reasoning=show_reasoning)
-
-
-def _stream_rich(stream: object, *, show_reasoning: bool = False) -> None:
-    """Stream with Rich Live markdown rendering — delegates to chat module."""
-    from querri.cli.chat import _stream_rich as _chat_stream_rich
-
-    _chat_stream_rich(stream, show_reasoning=show_reasoning)
-
-
-def _stream_json(stream: object) -> None:
-    """Accumulate full response and output structured
-    JSON -- delegates to chat module."""
-    from querri.cli.chat import _stream_json as _chat_stream_json
-
-    _chat_stream_json(stream)
+    run_chat_turn(
+        client,
+        stream,
+        project_id=project_id,
+        chat_id=chat_id,
+        is_json=is_json,
+        is_interactive=is_interactive,
+        show_reasoning=reasoning,
+    )

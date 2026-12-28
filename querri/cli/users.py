@@ -8,6 +8,8 @@ import typer
 
 from querri.cli._context import get_client
 from querri.cli._output import (
+    YES_OPTION,
+    confirm_or_exit,
     handle_api_error,
     print_detail,
     print_error,
@@ -121,6 +123,7 @@ def new_user(
     external_id: str | None = typer.Option(None, "--external-id", help="External ID."),
     first_name: str | None = typer.Option(None, "--first-name", help="First name."),
     last_name: str | None = typer.Option(None, "--last-name", help="Last name."),
+    yes: bool = YES_OPTION,
 ) -> None:
     """Create a new user."""
     obj = ctx.ensure_object(dict)
@@ -137,6 +140,11 @@ def new_user(
                 " --email EMAIL [--role ROLE]"
             )
             raise typer.Exit(code=1)
+    confirm_or_exit(
+        ctx,
+        f"Give {email} access to this organization as {role_id or role or 'member'}?",
+        yes=yes,
+    )
     client = get_client(ctx)
     try:
         user = client.users.create(
@@ -176,6 +184,7 @@ def update_user(
     ),
     first_name: str | None = typer.Option(None, "--first-name", help="New first name."),
     last_name: str | None = typer.Option(None, "--last-name", help="New last name."),
+    yes: bool = YES_OPTION,
 ) -> None:
     """Update a user."""
     obj = ctx.ensure_object(dict)
@@ -192,6 +201,12 @@ def update_user(
                 " USER_ID [options]"
             )
             raise typer.Exit(code=1)
+    if role is not None or role_id is not None:
+        confirm_or_exit(
+            ctx,
+            f"Change what user {user_id} can do, to role {role_id or role}?",
+            yes=yes,
+        )
     client = get_client(ctx)
     try:
         kwargs: dict[str, str] = {}
@@ -219,6 +234,7 @@ def update_user(
 def delete_user(
     ctx: typer.Context,
     user_id: str | None = typer.Argument(None, help="User ID."),
+    yes: bool = YES_OPTION,
 ) -> None:
     """Delete a user."""
     obj = ctx.ensure_object(dict)
@@ -233,6 +249,9 @@ def delete_user(
                 "Missing required argument USER_ID. Usage: querri user delete USER_ID"
             )
             raise typer.Exit(code=1)
+    confirm_or_exit(
+        ctx, f"Delete user {user_id}? They lose access to this organization.", yes=yes
+    )
     client = get_client(ctx)
     try:
         client.users.delete(user_id)

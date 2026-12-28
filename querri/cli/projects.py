@@ -15,6 +15,17 @@ if TYPE_CHECKING:
 
 import typer
 
+from querri._exceptions import StreamError
+from querri._outcome import (
+    CUT_OFF,
+    DONE,
+    FAILED,
+    NEEDS_ANSWER,
+    PARTIAL,
+    WORKING,
+    Outcome,
+)
+from querri.cli._agent import end_command
 from querri.cli._context import (
     _get_profile,
     _save_profile,
@@ -24,6 +35,8 @@ from querri.cli._context import (
 )
 from querri.cli._output import (
     IS_INTERACTIVE,
+    YES_OPTION,
+    confirm_or_exit,
     handle_api_error,
     print_detail,
     print_error,
@@ -416,9 +429,15 @@ def update_project(
 def delete_project(
     ctx: typer.Context,
     project_id: str = typer.Argument(help="Project ID."),
+    yes: bool = YES_OPTION,
 ) -> None:
     """Delete a project."""
     obj = ctx.ensure_object(dict)
+    confirm_or_exit(
+        ctx,
+        f"Delete project {project_id} and its results? This cannot be undone.",
+        yes=yes,
+    )
     client = get_client(ctx)
     try:
         client.projects.delete(project_id)
@@ -480,15 +499,12 @@ def run_project(
                 if not status.is_running:
                     break
                 if elapsed >= timeout:
-                    if obj.get("json"):
-                        from querri.cli._output import print_json_error
-
-                        print_json_error(
-                            "timeout", f"Run did not complete within {timeout}s", 1
-                        )
-                    else:
-                        print_error(f"Run did not complete within {timeout}s")
-                    raise typer.Exit(code=1)
+                    # The run goes on without us.
+                    end_command(
+                        Outcome(WORKING, f"Run did not complete within {timeout}s"),
+                        is_json=bool(obj.get("json")),
+                        payload={**status.model_dump(mode="json"), "error": "timeout"},
+                    )
                 if is_interactive:
                     sys.stderr.write(
                         f"\r⏳ Waiting... {elapsed}s elapsed (status: {status.status})"
@@ -506,12 +522,17 @@ def run_project(
         if is_interactive:
             sys.stderr.write("\r" + " " * 60 + "\r")
 
-        if obj.get("json"):
-            print_json(status)
-        elif obj.get("quiet"):
-            print_id(pid)
-        else:
-            print_success(f"Run completed: {status.status}")
+        outcome = _run_outcome(status.status)
+        if outcome.done and not obj.get("json"):
+            if obj.get("quiet"):
+                print_id(pid)
+            else:
+                print_success(f"Run completed: {status.status}")
+        end_command(
+            outcome,
+            is_json=bool(obj.get("json")),
+            payload=status.model_dump(mode="json"),
+        )
     else:
         if obj.get("json"):
             print_json(result)
@@ -519,6 +540,17 @@ def run_project(
             print_id(result.run_id)
         else:
             print_success(f"Run started: {result.run_id} (status: {result.status})")
+
+
+def _run_outcome(status: str) -> Outcome:
+    """How a run that is no longer running ended."""
+    if status in ("complete", "completed"):
+        return Outcome(DONE)
+    if status == "error":
+        return Outcome(FAILED, "The run ended with an error, or was cancelled.")
+    return Outcome(
+        CUT_OFF, f"The run stopped without finishing (its status is {status!r})."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -621,6 +653,7 @@ def add_source(
     if is_interactive and not is_json:
         print(f"  Adding source {source_id} to project...", file=sys.stderr)
 
+    text_parts: list[str] = []
     try:
         stream = client.projects.chats.stream(
             pid,
@@ -628,34 +661,40 @@ def add_source(
             prompt=prompt,
             user_id=uid,
         )
-        # Consume the stream to completion
-        text_parts: list[str] = []
         for event in stream.events():
             if event.event_type == "text-delta" and event.text:
                 text_parts.append(event.text)
-            elif event.event_type == "error":
-                print_error(f"Error: {event.error}")
-                raise typer.Exit(code=1)
+    except StreamError:
+        pass  # The stream's own outcome says how it broke.
     except Exception as exc:
-        if isinstance(exc, (typer.Exit, SystemExit)):
-            raise
         raise typer.Exit(code=handle_api_error(exc, is_json=is_json)) from None
 
     response_text = "".join(text_parts)
-
-    if is_json:
-        print_json(
-            {
-                "source_id": source_id,
-                "project_id": pid,
-                "status": "added",
-                "response": response_text,
-            }
+    outcome = stream.outcome
+    added = outcome.done or stream.loaded
+    if added and outcome.status == NEEDS_ANSWER:
+        # The source is in; the analyst is only offering what to do next.
+        outcome = Outcome(DONE)
+    elif added and not outcome.done:
+        outcome = Outcome(
+            PARTIAL, f"The source was added, but then: {outcome.message}"
         )
-    else:
-        print_success(f"Added source {source_id} to project")
+    if not is_json:
+        if added:
+            print_success(f"Added source {source_id} to project")
         if response_text.strip():
             print(response_text)
+    end_command(
+        outcome,
+        is_json=is_json,
+        payload={
+            "source_id": source_id,
+            "project_id": pid,
+            "chat_id": chat_id,
+            "status": "added" if added else "not_added",
+            "response": response_text,
+        },
+    )
 
 
 # ---------------------------------------------------------------------------

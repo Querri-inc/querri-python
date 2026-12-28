@@ -278,7 +278,7 @@ class TestUserRoles:
             }})
         )
         result = runner.invoke(
-            main_app, [*_GLOBAL, "user", "update", "u1", "--role-id", "nope"]
+            main_app, [*_GLOBAL, "user", "update", "u1", "-y", "--role-id", "nope"]
         )
         assert result.exit_code != 0
         assert _body(route) == {"role_id": "nope"}
@@ -383,7 +383,7 @@ class TestWorkspaceSharing:
             return_value=httpx.Response(200, json={"ok": True})
         )
         result = runner.invoke(main_app, [
-            *_GLOBAL, "share", "workspace", "add", "kpi", "kpi_1",
+            *_GLOBAL, "share", "workspace", "add", "-y", "kpi", "kpi_1",
             "--to", "finance", "--relation", "editor",
         ])
         assert result.exit_code == 0, result.output
@@ -398,7 +398,8 @@ class TestWorkspaceSharing:
             }})
         )
         result = runner.invoke(main_app, [
-            *_GLOBAL, "share", "workspace", "add", "kpi", "k1", "--to", "repo_default",
+            *_GLOBAL, "share", "workspace", "add", "-y", "kpi", "k1",
+            "--to", "repo_default",
         ])
         assert result.exit_code != 0
         assert "must be one of: source, project" in result.output
@@ -409,7 +410,7 @@ class TestWorkspaceSharing:
             return_value=httpx.Response(200, json={})
         )
         result = runner.invoke(main_app, [
-            *_GLOBAL, "share", "project", "add", "p1",
+            *_GLOBAL, "share", "project", "add", "-y", "p1",
             "--workspace", "repo_default", "--permission", "edit",
         ])
         assert result.exit_code == 0, result.output
@@ -776,6 +777,8 @@ def _card_turn() -> httpx.Response:
         {"type": "text-delta", "id": "t2", "delta": "Let me know."},
         {"type": "data-librarian", "data": {"chat_id": "chat_1",
                                             "assistant_message": "Let me know."}},
+        {"type": "finish", "finishReason": "tool-calls",
+         "messageMetadata": {"querri": {"finishReason": "tool_use"}}},
     ])
 
 
@@ -785,6 +788,7 @@ def _done_turn() -> httpx.Response:
         {"type": "data-librarian", "data": {
             "chat_id": "chat_1", "assistant_message": "Built orders_by_month.",
         }},
+        {"type": "finish", "finishReason": "stop"},
     ])
 
 
@@ -794,13 +798,14 @@ class TestLibraryChatChoices:
         _use_library()
         respx.post(f"{CLI_BASE}/library/chat").mock(return_value=_card_turn())
         result = runner.invoke(main_app, [*_GLOBAL, "library", "chat", "orders view"])
-        assert result.exit_code == 0, result.output
+        # An unanswered question is not a finished one.
+        assert result.exit_code == 10, result.output
         # Both segments, not only assistant_message's last-turn text.
         assert "Orders has 4,210 rows." in result.output
         assert "? Build this view?" in result.output
         assert "1. Build the view" in result.output
         assert "View: one row per order" in result.output
-        assert "--answer" in result.output
+        assert "querri library chat --chat-id chat_1" in result.output
 
     @respx.mock
     def test_answer_by_number_sends_the_label_in_the_same_chat(self) -> None:

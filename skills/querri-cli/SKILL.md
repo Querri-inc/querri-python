@@ -1,6 +1,6 @@
 ---
 name: querri-cli
-description: Work with the Querri data analysis platform via the querri CLI. Use this skill whenever the user wants to interact with Querri — creating or managing projects, uploading files, loading data sources, running analysis via chat, managing dashboards, sharing resources, handling API keys, managing users, working with access policies, embedded analytics, or any other Querri CLI operation. Also use when debugging Querri CLI issues, scripting automation against the Querri API, or exploring what the querri command can do.
+description: Work with the Querri data analysis platform via the querri CLI. Use this skill whenever the user wants to interact with Querri — creating or managing projects, uploading files, loading data sources, running analysis via chat, asking the Library agent, building dashboards, sharing resources, handling API keys, managing users, working with access policies, embedded analytics, or any other Querri CLI operation. Also use when debugging Querri CLI issues, scripting automation against the Querri API, or exploring what the querri command can do.
 ---
 
 # Querri CLI Skill
@@ -11,6 +11,68 @@ Querri is a data analysis platform. The `querri` CLI talks to the Querri API.
 **Upgrade:** `pip install --upgrade querri`
 
 The CLI is self-documenting — run `querri <command> --help` for full flag details.
+
+## Start with the Library agent
+
+For almost any request (a question about data, an analysis, a dashboard, a rule, a
+View), ask the Library agent. It finds the right data and does the work:
+
+```bash
+querri library list-libraries                 # once per org
+querri library use <library_id>
+querri --json library chat "What was net revenue by region last quarter?"
+querri --json library chat "Now make a dashboard of it"      # same chat
+querri --json library chat "Something unrelated" --new       # fresh chat
+```
+
+Use `project chat` only to work inside one project you already have, and
+`library ask` for a quick read-only answer with its SQL.
+
+### Never call it finished unless it is
+
+Every agent command says how the work ended, in its exit code and in `--json` as
+`outcome`. **Only exit 0 (`done`) means finished.** The text can sound finished
+when the work is not, so read the outcome, not the prose.
+
+| Exit | `outcome` | What to do |
+|---|---|---|
+| 0 | `done` | Report the result |
+| 1 | `failed` | Say it failed, and give `message`. Do not repeat it blindly: `error` says why (`credit_refused` means no credits left) |
+| 10 | `needs_answer` | Put the question to the person. `choices` holds the options when there are any |
+| 11 | `needs_approval` | Show the person what the agent wants to do. See below |
+| 12 | `working` | It goes on in the background. Check it with `library job <chat_id>` |
+| 13 | `partial` | Say what is missing: `message` names it |
+| 14 | `cut_off` | The answer is incomplete. Say so; look at the chat before you ask again |
+
+`project chat` also exits 10 when the agent gave its full answer and then offered a
+next step. Report the answer, and pass on the offer.
+
+### When it needs a yes
+
+The agent asks before it creates, changes or deletes most things. The chat then
+waits and refuses other messages (exit 11). **Only a person approves it,
+in Querri: give them the link.**
+
+1. Tell the person what the agent wants to do: each entry in `approvals` has a
+   `plan` with `title`, `effects` and `warnings`.
+2. Give them `chat_url`, and wait for them to say they have decided.
+3. If they do not want it, cancel it. The action is not done, and the chat can go on:
+
+```bash
+querri library chat --chat-id <chat_id> --cancel
+querri library chat --chat-id <chat_id> "Use Finance instead" --cancel   # and say what to do
+```
+
+### When it works in the background
+
+```bash
+querri --json library job <chat_id>               # read it once
+querri --json library job <chat_id> --wait        # up to 8 minutes; --timeout SECONDS
+querri library job <chat_id> --stop               # stop it; what it made is kept
+```
+
+It exits with the same codes; 11 here can mean a plan that a person starts
+in Querri, so give them `chat_url`. Needs a signed-in person, not an API key.
 
 ## Critical: Global Flags Must Come First
 
@@ -63,6 +125,12 @@ querri --json --no-interactive --project "$PROJ_ID" project add-source "$FILE_ID
 querri --json --no-interactive --project "$PROJ_ID" project chat -m "Summarize the data"
 ```
 
+**Commands that delete, or that give someone access, ask first.** In a script they
+do nothing and exit 1 (`confirmation_required`) unless you pass `--yes`. Get the
+person's yes before you add it. These are every `delete`, `key new`, `user new`,
+`user update` with a role, `share ... add`, `share source org`,
+`workspace add-member` and `policy remove`.
+
 ### 3. Work with an existing project
 
 ```bash
@@ -80,9 +148,9 @@ querri project list                                # list all (FGA-filtered)
 querri project get [project_id]                    # detail (default: active)
 querri project select <name_or_uuid>               # set active project
 querri project update [id] --name "New Name"       # rename
-querri project delete <id>                         # delete
+querri project delete <id> [--yes]                 # delete
 querri project show [id]                           # visual step DAG
-querri project run [id] --wait                     # run pipeline, optionally block
+querri project run [id] --wait                     # run; exits 12 if --timeout passes first
 querri project run-status [id]                     # check run status
 querri project run-cancel [id]                     # cancel running pipeline
 querri project add-source <file_id> [project_id]  # load a file into project
@@ -94,11 +162,13 @@ querri project add-source <file_id> [project_id]  # load a file into project
 
 ```bash
 querri file upload path/to/file.csv               # upload single file
+querri file upload file.csv --wait                # and wait until it can be queried
+querri source ready --wait                        # wait for every source in the workspace
 querri file upload "data/*.csv"                   # glob batch upload
 querri --json file upload file.csv                # upload + get JSON with id
 querri file list                                   # list uploaded files
 querri file get <file_id>                          # file details + column info
-querri file delete <file_id>                       # delete
+querri file delete <file_id> [--yes]               # delete
 ```
 
 Supported formats: CSV, Excel (.xlsx/.xls), JSON, Parquet, and others.
@@ -112,7 +182,8 @@ Supported formats: CSV, Excel (.xlsx/.xls), JSON, Parquet, and others.
 ```bash
 querri project chat -m "What is the average revenue by region?"   # send message
 querri project chat -m "break it down by region"                   # CONTINUES the same chat
-querri project chat -m "..." --model fast                          # model selection
+querri project chat -m "..." --fast                                # quicker, no checking pass
+querri project chat -m "..." --thorough                            # full checking (--model is ignored)
 querri project chat -m "..." --reasoning                           # show reasoning traces
 querri project chat show                                            # show conversation history
 querri project chat cancel                                          # cancel active stream
@@ -142,7 +213,7 @@ if you ever need to target a specific chat explicitly, pass the global
 querri project chat -m "start a completely separate analysis" --new   # forks — avoid unless intended
 ```
 
-Chat responses include `message_id`, `text` (the AI response), `tool_calls` (analysis steps run), `files` (any generated files), and `reasoning`.
+Chat responses include `message_id`, `text` (the AI response), `tool_calls` (analysis steps run), `files` (any generated files), `reasoning`, and `outcome` with `exit_code` (see the table at the top).
 
 ### Managing chat sessions
 
@@ -154,7 +225,7 @@ querri chat get [project_id] [chat_id]                     # chat detail
 querri chat new [project_id]                               # create a new chat session
 querri chat stream [project_id] [chat_id] --message "..."  # stream to a specific chat
 querri chat cancel [project_id] [chat_id]                  # cancel a specific chat
-querri chat delete [project_id] [chat_id]                  # delete
+querri chat delete [project_id] [chat_id] [--yes]          # delete
 ```
 
 ## Views
@@ -187,7 +258,7 @@ A view can only scan a source that has a materialized **QDF** (the parquet/icebe
 
 - **CSV / JSON / Parquet uploads auto-materialize at upload time** → usable in views immediately. ✅
 - **Excel (`.xlsx`/`.xls`) uploads do NOT auto-materialize.** By design, Excel files are registered-but-unparsed and only get a QDF on demand when an analysis (a project chat / `xlsx_inspect`) reads a specific sheet — so a brand-new `.xlsx` source has `row_count: null`, `columns: []`, and **cannot be referenced in a view**. ⚠️
-- **Workaround for spreadsheets:** convert the sheet to CSV and upload that (`querri file upload data.csv`), then point the view at the CSV's source UUID. (`source sync` to force-materialize is not available via the API — returns 501.)
+- **Workaround for spreadsheets:** convert the sheet to CSV and upload that (`querri file upload data.csv`), then point the view at the CSV's source UUID.
 - A **materialized view is itself a queryable source** — its UUID works both in `source query --source-id <viewid> --sql "... FROM data"` and as a `{source:<viewid>}` token inside another view.
 
 ### Two creation flows
@@ -218,6 +289,11 @@ querri view chat <UUID> -m "join customers with orders by customer_id"
 querri view chat <UUID> -m "add a filter for active customers only"
 ```
 
+It exits 1 when the change failed and 10 when the agent waits for your reply.
+`--json` prints the view, the agent's `text`, and `view_changed`. The server does
+not report every failure here: if you asked for a change and `view_changed` is
+false, the SQL is as it was.
+
 ### Other view commands
 
 ```bash
@@ -225,8 +301,8 @@ querri view list                                   # list all views
 querri view get <uuid>                             # view details
 querri view update <uuid> --sql "..."              # update SQL definition
 querri view preview <uuid>                         # preview rows without materializing
-querri view run [--view-ids <uuid,uuid>]         # materialize (omit for full DAG)
-querri view delete <uuid>                          # delete
+querri view run [--view-ids <uuid,uuid>]         # materialize (omit for full DAG); 13 = some failed, 12 = still building
+querri view delete <uuid> [--yes]                  # delete
 ```
 
 ## Sources
@@ -242,8 +318,8 @@ querri source query --source-id ID --sql SQL      # run SQL against source
 querri source ask <source_id> "question"          # NL question on source
 querri source new --name "X" --file f.json          # create source from JSON file
 querri source update <source_id> --name "..."     # update config
-querri source sync <source_id>                    # trigger sync (NOT in public API yet — 501)
-querri source delete <source_id>                  # delete
+querri source ready [--wait]                      # exits 0 when every source can be queried
+querri source delete <source_id> [--yes]          # delete
 querri source connectors                          # list available connector types
 ```
 
@@ -269,22 +345,22 @@ or referenced in a view (CSV/JSON/Parquet materialize on upload; Excel does not 
 
 ## Dashboards
 
+Make and change dashboards with the Library agent:
+
 ```bash
-querri dashboard list                             # ✅ works
-querri dashboard get <dashboard_id>               # ✅ works
-querri dashboard update <id> --name "..."         # ✅ works (name/description only)
-querri dashboard refresh <id>                     # ✅ works — trigger refresh
-querri dashboard refresh-status <id>              # ✅ works
-querri dashboard new --name "Name"                # ⚠️ 501 not_implemented — app-only for now
-querri dashboard delete <id>                      # ⚠️ 501 not_implemented — app-only for now
+querri library chat "Build a dashboard of revenue by region and month" --new
 ```
 
-**Heads-up — dashboard create/delete are not in the public API yet** (they return HTTP 501
-`not_implemented`; these are tracked gaps, not permanent). To *create* a dashboard or *pin charts*
-to one, use the Querri web app. From the CLI you can only list, read, update metadata, and refresh
-existing dashboards. `dashboard new` takes only `--name`/`--description` (no `--project` flag).
-Note: a Querri **project** already renders its own charts as a stacked "Data Flow" view, so a
-single project can stand in for a lightweight dashboard when you can't create a real one via CLI.
+```bash
+querri dashboard list
+querri dashboard get <dashboard_id>
+querri dashboard update <id> --name "..."         # name and description only
+querri dashboard refresh <id> --wait              # exits 0 only when every project behind it ran
+querri dashboard refresh-status <id>
+```
+
+`refresh --wait` exits 1 when no project ran and 13 when some did not
+(`failed_projects` in `--json`). Delete a dashboard in the Querri app.
 
 ## Workspaces
 
@@ -316,10 +392,11 @@ querri library fact-kinds                          # what record-fact --kind acc
 querri library record-fact "Net revenue excludes tax" --kind rule -a <node_id>
 querri library kpi-create "ARR" -c efficiency      # categories match any case
 querri library move <node_id>... --to finance      # re-home Facts/KPIs/Collections/questions
-querri library delete <node_id> [--yes]
+querri library delete <node_id> [--yes]            # asks first
 querri library view-build "Revenue" -s "Orders 2026" -s customers   # names or ids
 querri library chat "build a view of orders by month"
-querri library chat "build a view of orders by month" --answer 1    # answer its choice card
+querri library chat "Build the view"                # answer its choice card
+querri library job <chat_id>                       # background work
 ```
 
 Library creates (collections, questions, facts, KPIs) are homed in the active
@@ -330,15 +407,18 @@ A KPI is one measure with no breakdown — for "by region", build a View.
 
 **Choice cards.** When the Librarian ends on a question ("Build this view?"),
 `library chat` prints it with numbered options. In a terminal it prompts; in a
-script pass `--answer <number|label>` (same chat). Approving needs the option's
-exact label — "yes" / "Sí" is read as a revision, not an approval. `--json`
-returns the card as `choices`; with `--answer`, `{"turns": [...]}`. The printed
+script it exits 10: send the option's label, or your own words, as the next
+message in the same chat. (`--answer <number|label>` answers a card in the same
+call that brings it up, so it sends your message first.) On a review card a plain
+"yes" builds it, so send one only after the person said yes. `--json` returns the card as `choices`; when `--answer` was
+used, `{"turns": [...]}`. The printed
 reply is every text segment the agent streamed (`narrative`), not just its last
 sentence.
 
 ## Sharing & Access
 
 ```bash
+# Every `add` asks first; pass --yes in scripts.
 # Any item → a whole workspace (type passes through; the server says what it shares)
 querri share workspace add collection <id> --to finance [--relation editor]
 querri share workspace remove collection <id> --from finance
@@ -357,8 +437,6 @@ querri share dashboard list <dashboard_id>
 
 # Sources
 querri share source add <source_id> --user-id <user_id> [--permission view]
-querri share source remove <source_id> <user_id>
-querri share source list <source_id>
 querri share source org <source_id> [--permission view] [--disable]   # org-wide sharing on/off
 ```
 
@@ -368,7 +446,7 @@ querri share source org <source_id> [--permission view] [--disable]   # org-wide
 querri key list
 querri key get <key_id>
 querri key new --name "My Key" --scopes "admin:projects:read,admin:projects:write"
-querri key delete <key_id>
+querri key delete <key_id>       # new and delete ask first (--yes)
 ```
 
 Valid scopes (an unknown name is rejected with `400 invalid_parameters`):
@@ -397,7 +475,7 @@ querri user new --email "user@example.com" --first-name "..." --last-name "..."
 querri user update <user_id> --role admin --first-name "..."   # admin | member | guest
 querri user update <user_id> --role-id ev-datapro            # a Custom Role, by id or key
 querri user new --email "user@example.com" --role-id ev-datapro
-querri user delete <user_id>
+querri user delete <user_id>     # new, delete and a role change ask first (--yes)
 ```
 
 With `--role-id` the seat follows the custom role; pass `--role` too only if it
@@ -469,6 +547,11 @@ See `references/json-shapes.md` for the exact fields returned by each command.
 | 4 | Rate limited |
 | 5 | Server error |
 | 6 | Forbidden (403) — e.g. `permission_denied`, `insufficient_scope`, an embed role refusal |
+| 10 | The agent needs your answer |
+| 11 | The agent needs your approval |
+| 12 | Still working; you stopped waiting, or it goes on in the background |
+| 13 | Only partly done |
+| 14 | Cut off, or an ending this version does not know |
 
 With `--json`, every error prints one JSON object on stdout — the same keys and values as CLI
 2.1.0, plus `exit_code` (the process exit code; added in 2.2.0). An API error prints:
@@ -489,9 +572,11 @@ With `--json`, every error prints one JSON object on stdout — the same keys an
   exposes them as `APIError.permission` / `.reason`.
 
 Other errors print `{"error": "<kind>", "message": "...", "code": <exit code>, "exit_code": <exit
-code>}` (plus `hint` on a missing-credentials error). Two keep their 2.1.0 shape exactly:
-`querri view run` timing out prints `{"error": "<message>", "exit_code": 1}`, and `querri auth
-switch-org` with one org prints `{"error": "single_org", "message": "...", "exit_code": 1}`.
+code>}` (plus `hint` on a missing-credentials error). `querri auth switch-org` with one org prints
+`{"error": "single_org", "message": "...", "exit_code": 1}`.
+
+Agent commands that end without finishing print their normal output plus `outcome`, `exit_code`
+and `message`. A `failed` or `cut_off` one also has `error`, a short reason.
 
 ## Troubleshooting
 

@@ -8,6 +8,8 @@ import typer
 
 from querri.cli._context import get_client
 from querri.cli._output import (
+    YES_OPTION,
+    confirm_or_exit,
     handle_api_error,
     print_detail,
     print_error,
@@ -205,6 +207,7 @@ def new_key(
     ip_allowlist: str | None = typer.Option(
         None, "--ip-allowlist", help="Comma-separated IP allowlist."
     ),
+    yes: bool = YES_OPTION,
 ) -> None:
     """Create a new API key.
 
@@ -240,6 +243,11 @@ def new_key(
             raise typer.Exit(code=1)
     else:
         scope_list = [s.strip() for s in scopes.split(",")]
+    confirm_or_exit(
+        ctx,
+        f"Create API key {name!r}? Whoever has it can use: {', '.join(scope_list)}.",
+        yes=yes,
+    )
     client = get_client(ctx)
     ip_list = [ip.strip() for ip in ip_allowlist.split(",")] if ip_allowlist else None
 
@@ -287,6 +295,7 @@ def new_key(
 def delete_key(
     ctx: typer.Context,
     key_id: str | None = typer.Argument(None, help="API key ID."),
+    yes: bool = YES_OPTION,
 ) -> None:
     """Delete an API key."""
     obj = ctx.ensure_object(dict)
@@ -301,6 +310,11 @@ def delete_key(
                 "Missing required argument KEY_ID. Usage: querri key delete KEY_ID"
             )
             raise typer.Exit(code=1)
+    confirm_or_exit(
+        ctx,
+        f"Delete API key {key_id}? Everything that uses it stops working.",
+        yes=yes,
+    )
     client = get_client(ctx)
     try:
         client.keys.delete(key_id)

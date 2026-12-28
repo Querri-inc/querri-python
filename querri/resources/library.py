@@ -12,9 +12,12 @@ import time
 from collections.abc import AsyncIterator, Iterator
 from typing import Any, TypeVar, cast
 
+import httpx
 from pydantic import BaseModel
 
 from .._base_client import AsyncHTTPClient, SyncHTTPClient
+from .._exceptions import StreamError, StreamTimeoutError
+from .._outcome import Outcome, TurnReader
 from ..types.library import (
     AskResponse,
     BackfillResponse,
@@ -64,6 +67,9 @@ _TModel = TypeVar("_TModel", bound=BaseModel)
 
 def _sse_event(line: str) -> dict[str, Any] | None | bool:
     """One SSE line → its parsed event, ``None`` to skip, ``False`` at ``[DONE]``."""
+    if line.startswith(": stream-stale"):
+        # A comment, but it is how the server says it lost sight of the agent.
+        return {"type": "stream-stale"}
     if not line or not line.startswith("data: "):
         return None
     payload = line[len("data: "):]
@@ -74,6 +80,53 @@ def _sse_event(line: str) -> dict[str, Any] | None | bool:
     except json.JSONDecodeError:
         return None
     return event if isinstance(event, dict) else None
+
+
+def _broken_stream(exc: httpx.TransportError) -> StreamError:
+    """The typed error for a connection that failed mid-stream."""
+    if isinstance(exc, httpx.TimeoutException):
+        return StreamTimeoutError("The agent sent nothing for too long.")
+    return StreamError(f"The connection dropped before the end: {exc}")
+
+
+def _chat_body(
+    *,
+    library_id: str,
+    message: str,
+    chat_id: str | None,
+    mode: str,
+    cancel_pending: bool,
+) -> dict[str, Any]:
+    """The ``POST /library/chat`` body, shared by the sync and async clients."""
+    body: dict[str, Any] = {
+        "library_id": library_id,
+        "message": message,
+        "mode": mode,
+    }
+    if chat_id:
+        body["chat_id"] = chat_id
+    if cancel_pending:
+        body["resolve_pending"] = "cancel"
+    return body
+
+
+def _build_result(reader: TurnReader) -> dict[str, Any]:
+    """The build's own result. A build that ended without one is a failure, in the
+    shape the server uses for one. Not retryable: it may still have been built."""
+    if reader.built:
+        return reader.built
+    return {"error": reader.build_outcome().message, "retryable": False}
+
+
+def _data_of(response: httpx.Response) -> dict[str, Any]:
+    data = response.json().get("data")
+    return data if isinstance(data, dict) else {}
+
+
+def _job_of(envelope_json: dict[str, Any]) -> dict[str, Any] | None:
+    data = envelope_json.get("data")
+    job = data.get("job") if isinstance(data, dict) else None
+    return job if isinstance(job, dict) else None
 
 
 def _node_list(envelope_json: dict[str, Any]) -> NodeListResponse:
@@ -152,44 +205,39 @@ class _ChatDrain:
     read the stream the same way:
 
     * ``tool-input-available`` / ``tool-output-available`` pair into tool calls;
-    * an ``ask_choices`` output (``presented`` + ``options``) becomes
-      :attr:`ChatResponse.choices`;
     * ``text-delta`` chunks build :attr:`ChatResponse.narrative`, a new text
       id starting a new paragraph;
-    * ``data-librarian`` carries chat id, turn and token metadata.
+    * ``data-librarian`` carries chat id, turn and token metadata;
+    * :class:`~querri._outcome.TurnReader` decides how the turn ended.
     """
 
     def __init__(self) -> None:
-        self.tool_inputs: dict[str, dict[str, Any]] = {}
+        self.reader = TurnReader()
         self._t0: dict[str, float] = {}
         self.tool_calls: list[dict[str, Any]] = []
         self._segments: list[list[str]] = []
         self._text_id: object = None
         self.meta: dict[str, Any] = {}
-        self.choices: dict[str, Any] | None = None
+
+    def tool_name(self, tool_call_id: str) -> str:
+        """The tool a call id belongs to, or an empty string."""
+        return self.reader.tools.get(tool_call_id, ("", None))[0]
 
     def feed(self, ev: dict[str, Any]) -> None:
+        self.reader.feed(ev)
         etype = ev.get("type", "")
         if etype == "tool-input-available":
-            tcid = ev.get("toolCallId", "")
-            self.tool_inputs[tcid] = {
-                "name": ev.get("toolName", ""),
-                "input": ev.get("input", {}),
-            }
-            self._t0[tcid] = time.monotonic()
+            self._t0[ev.get("toolCallId", "")] = time.monotonic()
         elif etype == "tool-output-available":
             tcid = ev.get("toolCallId", "")
-            called = self.tool_inputs.get(tcid, {})
-            output = ev.get("output", {})
+            name, value = self.reader.tools.get(tcid, ("", {}))
             t0 = self._t0.get(tcid, time.monotonic())
             self.tool_calls.append({
-                "name": called.get("name", ""),
-                "input": called.get("input", {}),
-                "result": output,
+                "name": name,
+                "input": value,
+                "result": ev.get("output", {}),
                 "duration_ms": int((time.monotonic() - t0) * 1000),
             })
-            if is_choice_card(output):
-                self.choices = output
         elif etype == "text-delta":
             text_id = ev.get("id")
             if not self._segments or text_id != self._text_id:
@@ -204,32 +252,35 @@ class _ChatDrain:
         parts = ["".join(seg).strip() for seg in self._segments]
         return "\n\n".join(p for p in parts if p)
 
-    def response(self, *, library_id: str, chat_id: str | None) -> ChatResponse:
+    def response(
+        self,
+        *,
+        library_id: str,
+        chat_id: str | None,
+        outcome: Outcome | None = None,
+    ) -> ChatResponse:
+        """The turn as one object. ``outcome`` replaces the stream's own, for a
+        caller that also read the chat's background job."""
         meta = self.meta
         narrative = self.narrative
+        outcome = outcome or self.reader.outcome()
         return ChatResponse(
-            chat_id=meta.get("chat_id", chat_id or ""),
-            library_id=meta.get("library_id", library_id),
+            chat_id=self.reader.chat_id or chat_id or "",
+            library_id=meta.get("library_id") or library_id,
             assistant_message=meta.get("assistant_message") or narrative,
             narrative=narrative or str(meta.get("assistant_message") or ""),
-            choices=self.choices,
+            choices=outcome.choices or self.reader.choices,
+            outcome=outcome.status,
+            message=outcome.message,
+            code=outcome.code,
+            approvals=outcome.approvals,
             tool_calls=self.tool_calls,  # type: ignore[arg-type]
-            turns_used=meta.get("turns_used", 0),
-            stop_reason=meta.get("stop_reason", ""),
-            input_tokens=meta.get("input_tokens", 0),
-            output_tokens=meta.get("output_tokens", 0),
-            total_ms=meta.get("total_ms", 0),
+            turns_used=meta.get("turns_used") or 0,
+            stop_reason=meta.get("stop_reason") or "",
+            input_tokens=meta.get("input_tokens") or 0,
+            output_tokens=meta.get("output_tokens") or 0,
+            total_ms=meta.get("total_ms") or 0,
         )
-
-
-def is_choice_card(output: Any) -> bool:
-    """Is this tool output an ``ask_choices`` card the person must answer?"""
-    return (
-        isinstance(output, dict)
-        and bool(output.get("presented"))
-        and isinstance(output.get("options"), list)
-        and bool(output.get("options"))
-    )
 
 
 def choice_label(card: dict[str, Any], answer: str) -> str | None:
@@ -508,21 +559,25 @@ class Library:
         message: str,
         chat_id: str | None = None,
         mode: str = "default",
+        cancel_pending: bool = False,
     ) -> Iterator[dict[str, Any]]:
-        """Stream LibrarianAgent events. Yields parsed event dicts as they
-        arrive — typically `tool_use`, `tool_progress`, `tool_result`,
-        `assistant_text`, and finally `done`.
+        """Stream the Library agent's events as parsed dicts, as they arrive.
 
-        `mode="onboarding"` pins the W01 onboarding-mode system prompt +
-        tool palette on the server side (Phase 3).
+        Use :meth:`chat` unless you need them live: it also says how the turn
+        ended.
+
+        Args:
+            library_id: Library to chat in.
+            message: The person's message.
+            chat_id: Continue this chat.
+            mode: ``default`` or ``onboarding``.
+            cancel_pending: Drop every action the chat is waiting to have approved,
+                and go on with ``message``. Approving is done in Querri.
         """
-        body: dict[str, Any] = {
-            "library_id": library_id,
-            "message": message,
-            "mode": mode,
-        }
-        if chat_id:
-            body["chat_id"] = chat_id
+        body = _chat_body(
+            library_id=library_id, message=message, chat_id=chat_id, mode=mode,
+            cancel_pending=cancel_pending,
+        )
         yield from self._stream("/library/chat", body)
 
     def _stream(self, path: str, body: dict[str, Any]) -> Iterator[dict[str, Any]]:
@@ -541,6 +596,8 @@ class Library:
                     break
                 if isinstance(event, dict):
                     yield event
+        except httpx.TransportError as exc:
+            raise _broken_stream(exc) from exc
         finally:
             response.close()
 
@@ -644,6 +701,7 @@ class Library:
         message: str,
         chat_id: str | None = None,
         mode: str = "default",
+        cancel_pending: bool = False,
     ) -> ChatResponse:
         """Run one Librarian turn and drain it into a :class:`ChatResponse`.
 
@@ -653,17 +711,77 @@ class Library:
                 send the chosen option's ``label`` (see :func:`choice_label`).
             chat_id: Continue this chat.
             mode: ``default`` or ``onboarding``.
+            cancel_pending: Drop every action the chat is waiting to have approved.
+                See :meth:`Library.chat_stream`.
 
         Returns:
-            The turn. Show ``narrative`` to a person; ``choices`` is set when
-            the agent is waiting on a choice.
+            The turn. Read ``outcome`` first: only ``done`` means the work is
+            finished. Show ``narrative`` to a person; ``choices`` and
+            ``approvals`` hold what the agent is waiting for. Work the agent
+            started in the background is read with :meth:`Library.get_job`.
         """
         drain = _ChatDrain()
         for ev in self.chat_stream(
-            library_id=library_id, message=message, chat_id=chat_id, mode=mode
+            library_id=library_id, message=message, chat_id=chat_id, mode=mode,
+            cancel_pending=cancel_pending,
         ):
             drain.feed(ev)
         return drain.response(library_id=library_id, chat_id=chat_id)
+
+    # ── Background work and stopping ─────────────────────────────────────────
+
+    def get_job(self, chat_id: str) -> dict[str, Any] | None:
+        """The background work the agent started in a chat, or None.
+
+        Needs a signed-in person: the server has no jobs for API keys, and
+        answers 404 to one.
+
+        Args:
+            chat_id: The Library chat.
+
+        Returns:
+            The job as the server reads it now: ``live``, ``awaiting_start``,
+            ``end_reason`` and ``steps`` (each with ``status``, ``outputs`` and
+            ``error``).
+        """
+        resp = self._http.get(f"/library/chats/{chat_id}/job")
+        return _job_of(resp.json())
+
+    def advance_job(self, chat_id: str) -> dict[str, Any]:
+        """Let a job take its next step now. Call it when ``news`` is true on
+        :meth:`get_job`: reading a job tells the server someone is watching, so
+        the watcher is asked to move it on.
+
+        Args:
+            chat_id: The Library chat.
+
+        Returns:
+            ``continued`` and ``reason``.
+        """
+        return _data_of(self._http.post(f"/library/chats/{chat_id}/job/advance"))
+
+    def stop_job(self, chat_id: str) -> dict[str, Any]:
+        """Stop a chat's background work. What it already made is kept.
+
+        Args:
+            chat_id: The Library chat.
+
+        Returns:
+            ``stopped``.
+        """
+        return _data_of(self._http.post(f"/library/chats/{chat_id}/job/stop"))
+
+    def cancel_chat(self, chat_id: str) -> dict[str, Any]:
+        """Stop the answer the agent is writing in a chat.
+
+        Args:
+            chat_id: The Library chat.
+
+        Returns:
+            ``status``: ``cancelled`` or ``no_active_stream``.
+        """
+        resp = self._http.post(f"/library/chats/{chat_id}/cancel")
+        return cast("dict[str, Any]", resp.json())
 
     # ── Collection contents + view build (P3c) ────────────────────────────────
 
@@ -724,7 +842,7 @@ class Library:
         ``answers_written`` on success, or ``error`` / ``retryable`` on
         failure). Use :meth:`build_view_stream` to surface live progress.
         """
-        result: dict[str, Any] = {}
+        reader = TurnReader()
         for ev in self.build_view_stream(
             collection_id=collection_id,
             source_node_ids=source_node_ids,
@@ -734,9 +852,8 @@ class Library:
             instructions=instructions,
             workspace_id=workspace_id,
         ):
-            if ev.get("type") == "data-view-built":
-                result = ev.get("data", {}) or {}
-        return result
+            reader.feed(ev)
+        return _build_result(reader)
 
     # ── Read ────────────────────────────────────────────────────────────────
 
@@ -1180,14 +1297,13 @@ class AsyncLibrary:
         message: str,
         chat_id: str | None = None,
         mode: str = "default",
+        cancel_pending: bool = False,
     ) -> AsyncIterator[dict[str, Any]]:
-        body: dict[str, Any] = {
-            "library_id": library_id,
-            "message": message,
-            "mode": mode,
-        }
-        if chat_id:
-            body["chat_id"] = chat_id
+        """Async parallel of :meth:`Library.chat_stream`."""
+        body = _chat_body(
+            library_id=library_id, message=message, chat_id=chat_id, mode=mode,
+            cancel_pending=cancel_pending,
+        )
         async for event in self._stream("/library/chat", body):
             yield event
 
@@ -1204,6 +1320,8 @@ class AsyncLibrary:
                     break
                 if isinstance(event, dict):
                     yield event
+        except httpx.TransportError as exc:
+            raise _broken_stream(exc) from exc
         finally:
             await response.aclose()
 
@@ -1299,6 +1417,7 @@ class AsyncLibrary:
         message: str,
         chat_id: str | None = None,
         mode: str = "default",
+        cancel_pending: bool = False,
     ) -> ChatResponse:
         """Run one Librarian turn and drain it into a :class:`ChatResponse`.
 
@@ -1308,17 +1427,75 @@ class AsyncLibrary:
                 send the chosen option's ``label`` (see :func:`choice_label`).
             chat_id: Continue this chat.
             mode: ``default`` or ``onboarding``.
+            cancel_pending: Drop every action the chat is waiting to have approved.
+                See :meth:`Library.chat_stream`.
 
         Returns:
-            The turn. Show ``narrative`` to a person; ``choices`` is set when
-            the agent is waiting on a choice.
+            The turn. Read ``outcome`` first: only ``done`` means the work is
+            finished. Show ``narrative`` to a person; ``choices`` and
+            ``approvals`` hold what the agent is waiting for. Work the agent
+            started in the background is read with :meth:`Library.get_job`.
         """
         drain = _ChatDrain()
         async for ev in self.chat_stream(
-            library_id=library_id, message=message, chat_id=chat_id, mode=mode
+            library_id=library_id, message=message, chat_id=chat_id, mode=mode,
+            cancel_pending=cancel_pending,
         ):
             drain.feed(ev)
         return drain.response(library_id=library_id, chat_id=chat_id)
+
+    async def get_job(self, chat_id: str) -> dict[str, Any] | None:
+        """The background work the agent started in a chat, or None.
+
+        Needs a signed-in person: the server has no jobs for API keys, and
+        answers 404 to one.
+
+        Args:
+            chat_id: The Library chat.
+
+        Returns:
+            The job as the server reads it now: ``live``, ``awaiting_start``,
+            ``end_reason`` and ``steps`` (each with ``status``, ``outputs`` and
+            ``error``).
+        """
+        resp = await self._http.get(f"/library/chats/{chat_id}/job")
+        return _job_of(resp.json())
+
+    async def advance_job(self, chat_id: str) -> dict[str, Any]:
+        """Let a job take its next step now. Call it when ``news`` is true on
+        :meth:`get_job`: reading a job tells the server someone is watching, so
+        the watcher is asked to move it on.
+
+        Args:
+            chat_id: The Library chat.
+
+        Returns:
+            ``continued`` and ``reason``.
+        """
+        return _data_of(await self._http.post(f"/library/chats/{chat_id}/job/advance"))
+
+    async def stop_job(self, chat_id: str) -> dict[str, Any]:
+        """Stop a chat's background work. What it already made is kept.
+
+        Args:
+            chat_id: The Library chat.
+
+        Returns:
+            ``stopped``.
+        """
+        return _data_of(await self._http.post(f"/library/chats/{chat_id}/job/stop"))
+
+    async def cancel_chat(self, chat_id: str) -> dict[str, Any]:
+        """Stop the answer the agent is writing in a chat.
+
+        Args:
+            chat_id: The Library chat.
+
+        Returns:
+            ``status``: ``cancelled`` or ``no_active_stream``.
+        """
+        resp = await self._http.post(f"/library/chats/{chat_id}/cancel")
+        return cast("dict[str, Any]", resp.json())
 
     async def collection_contents(self, collection_id: str) -> CollectionContents:
         """Async parallel of :meth:`Library.collection_contents`."""
@@ -1368,7 +1545,7 @@ class AsyncLibrary:
         workspace_id: str | None = None,
     ) -> dict[str, Any]:
         """Async parallel of :meth:`Library.build_view`."""
-        result: dict[str, Any] = {}
+        reader = TurnReader()
         async for ev in self.build_view_stream(
             collection_id=collection_id,
             source_node_ids=source_node_ids,
@@ -1378,9 +1555,8 @@ class AsyncLibrary:
             instructions=instructions,
             workspace_id=workspace_id,
         ):
-            if ev.get("type") == "data-view-built":
-                result = ev.get("data", {}) or {}
-        return result
+            reader.feed(ev)
+        return _build_result(reader)
 
     async def get_node(self, node_id: str) -> LibraryNode:
         resp = await self._http.get(f"/library/nodes/{node_id}")

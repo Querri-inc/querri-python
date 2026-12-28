@@ -256,7 +256,7 @@ def test_sync_chat_without_deltas_falls_back_to_assistant_message() -> None:
 
 
 def test_error_output_is_not_a_card() -> None:
-    from querri.resources.library import is_choice_card
+    from querri._outcome import is_choice_card
 
     assert not is_choice_card({"error": "ask_choices needs a `question`"})
     assert not is_choice_card({"presented": True, "options": []})

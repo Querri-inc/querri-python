@@ -6,11 +6,33 @@ import contextlib
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 import typer
 
+from querri._exceptions import StreamError
+from querri._outcome import (
+    CUT_OFF,
+    DONE,
+    FAILED,
+    NEEDS_APPROVAL,
+    PARTIAL,
+    WORKING,
+    Outcome,
+    TurnReader,
+    job_outcome,
+    outcome_from_error,
+)
+from querri.cli._agent import (
+    chat_link,
+    end_command,
+    is_person,
+    print_approvals,
+    print_job,
+    with_background_work,
+)
 from querri.cli._context import (
     WORKSPACE_OPTION,
     _resolve_workspace,
@@ -19,6 +41,7 @@ from querri.cli._context import (
     workspace_kwarg,
 )
 from querri.cli._output import (
+    confirm_or_exit,
     handle_api_error,
     print_detail,
     print_error,
@@ -629,7 +652,9 @@ def link_nodes(
 @library_app.command("chat")
 def chat_cmd(
     ctx: typer.Context,
-    message: str = typer.Argument(..., help="Message to send to the Librarian."),
+    message: str | None = typer.Argument(
+        None, help="Message to the Library agent. Optional with --cancel."
+    ),
     library_id: str = typer.Option(
         None, "--library-id", "-l", help="Library (defaults to active)."
     ),
@@ -659,18 +684,32 @@ def chat_cmd(
             "a terminal you are prompted instead."
         ),
     ),
+    cancel: bool = typer.Option(
+        False, "--cancel", help="Cancel every waiting action, so the chat can go on."
+    ),
 ) -> None:
-    """Chat with the Librarian agent — search, record facts, commission views.
+    """Ask the Library agent: questions, analysis, dashboards, rules, views.
 
-    When the agent asks you to choose (a choice card, e.g. "Build this view?"),
-    the question and numbered options are printed. In a terminal you are
-    prompted; otherwise pass ``--answer <number|label>`` (or re-run with the
-    label as the message). Approving a plan needs the option's exact label —
-    a free-text "yes" is read as a revision, not an approval. ``--json`` emits
-    the card as ``choices``; with ``--answer`` it emits ``{"turns": [...]}``.
+    Exits 0 only when the work is done. 1 failed, 10 needs your answer, 11 needs
+    your approval, 12 still working in the background, 13 partly done, 14 cut off.
+
+    When the agent asks you to choose, the question and numbered options are
+    printed. In a terminal you are prompted; otherwise pass ``--answer
+    <number|label>``, or send your reply as the next message.
+
+    When it wants to act on something that needs a yes, the action is printed with
+    a link to the chat in Querri, where you approve it. The chat waits until then.
+    ``--cancel`` drops the action, so the chat can go on.
+
+    ``--json`` prints the turn with ``outcome`` and ``exit_code``; with
+    ``--answer`` it adds ``turns``.
     """
     obj = ctx.ensure_object(dict)
     is_json = bool(obj.get("json"))
+    if new and cancel:
+        raise typer.BadParameter("--new starts a chat with nothing to cancel.")
+    if not message and not cancel:
+        raise typer.BadParameter("Say something to the agent.", param_hint="MESSAGE")
     client = get_client(ctx)
     lib_id = _resolve_library_id(library_id, client)
 
@@ -681,14 +720,25 @@ def chat_cmd(
         if last:
             resolved_chat = str(last)
 
+    if not message and not _is_waiting(client, resolved_chat, is_json=is_json):
+        # Sent anyway, the agent would answer the word "Cancelled".
+        end_command(
+            Outcome(
+                FAILED, "Nothing in this chat is waiting for approval.",
+                code="nothing_waiting",
+            ),
+            is_json=is_json, payload={"chat_id": resolved_chat or ""},
+        )
+
     turns: list[ChatResponse] = []
     pending_answer: str | None = answer
-    next_message = message
+    next_message = message or "Cancelled"
     while True:
-        result = _chat_turn(
-            client, lib_id, next_message, resolved_chat,
+        result, outcome = _chat_turn(
+            client, lib_id, next_message, resolved_chat, cancel=cancel,
             show_tools=show_tools and not is_json, is_json=is_json,
         )
+        cancel = False
         turns.append(result)
         resolved_chat = result.chat_id or resolved_chat
         if resolved_chat:
@@ -698,7 +748,12 @@ def chat_cmd(
         if not is_json:
             _print_chat_turn(result, show_tools=show_tools)
 
-        card = result.choices
+        if outcome.approvals:
+            if not is_json:
+                print_approvals(client, outcome.approvals, resolved_chat or "")
+            break
+
+        card = outcome.choices
         if not card:
             break
         if not is_json:
@@ -714,8 +769,8 @@ def chat_cmd(
         else:
             if not is_json:
                 print(
-                    "\nAnswer with: querri library chat --answer <number|label> "
-                    "\"<same message>\"  (or send the label as the message)",
+                    f"\nAnswer with: querri library chat --chat-id {resolved_chat} "
+                    "\"<the option's label, or your own words>\"",
                     file=sys.stderr,
                 )
             break
@@ -723,15 +778,38 @@ def chat_cmd(
             print(f"\nyou › {label}", flush=True)
         next_message = label
 
-    if is_json:
-        if len(turns) == 1:
-            print_json(turns[0].model_dump())
-        else:
-            print_json({"turns": [t.model_dump() for t in turns]})
+    if not is_json and outcome.job:
+        print_job(client, outcome.job, resolved_chat or "")
+    end_command(
+        outcome, is_json=is_json,
+        payload=_chat_payload(client, turns, resolved_chat or ""),
+    )
+
+
+def _chat_payload(
+    client: Any, turns: list[ChatResponse], chat_id: str
+) -> dict[str, Any]:
+    """What ``--json`` prints for a chat: the turn, or all of them."""
+    payload = turns[-1].model_dump()
+    if len(turns) > 1:
+        payload = {"chat_id": chat_id, "turns": [t.model_dump() for t in turns]}
+    if chat_id:
+        payload["chat_url"] = chat_link(client, chat_id)
+    return payload
 
 
 def _is_interactive() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def _is_waiting(client: Any, chat_id: str | None, *, is_json: bool) -> bool:
+    """Is an action in this chat waiting for approval?"""
+    if not chat_id:
+        return False
+    try:
+        return bool(client.library.get_chat(chat_id).get("pending_approvals"))
+    except Exception as exc:
+        raise typer.Exit(code=handle_api_error(exc, is_json=is_json)) from None
 
 
 def _chat_turn(
@@ -740,23 +818,50 @@ def _chat_turn(
     message: str,
     chat_id: str | None,
     *,
+    cancel: bool = False,
     show_tools: bool,
     is_json: bool,
-) -> ChatResponse:
-    """Stream one Librarian turn, printing the tool trace if asked."""
+) -> tuple[ChatResponse, Outcome]:
+    """Stream one Library agent turn, and work out how it ended."""
     drain = _ChatDrain()
+    outcome: Outcome | None = None
     try:
         for ev in client.library.chat_stream(
-            library_id=lib_id, message=message, chat_id=chat_id
+            library_id=lib_id, message=message, chat_id=chat_id, cancel_pending=cancel
         ):
             drain.feed(ev)
             if show_tools:
                 _print_tool_event(ev, drain)
-    except typer.Exit:
-        raise
+    except StreamError as exc:
+        drain.reader.lost(str(exc))
+    except KeyboardInterrupt:
+        outcome = _stop_turn(client, drain.reader.chat_id or chat_id)
     except Exception as exc:
-        raise typer.Exit(code=handle_api_error(exc, is_json=is_json)) from None
-    return drain.response(library_id=lib_id, chat_id=chat_id)
+        outcome = outcome_from_error(exc)
+        if outcome is None:
+            raise typer.Exit(code=handle_api_error(exc, is_json=is_json)) from None
+    if outcome is None:
+        outcome = with_background_work(
+            client, drain.reader.chat_id or chat_id or "", drain.reader.outcome(),
+            used_tools=bool(drain.tool_calls),
+        )
+    return (
+        drain.response(library_id=lib_id, chat_id=chat_id, outcome=outcome),
+        outcome,
+    )
+
+
+def _stop_turn(client: Any, chat_id: str | None) -> Outcome:
+    """Ctrl-C. Closing the connection does not stop the agent, so ask it to stop."""
+    try:
+        stopped = bool(chat_id) and (
+            client.library.cancel_chat(chat_id).get("status") == "cancelled"
+        )
+    except Exception:  # noqa: BLE001 — then it may well be running
+        stopped = False
+    if stopped:
+        return Outcome(CUT_OFF, "You stopped it. What it had finished is kept.")
+    return Outcome(WORKING, "You stopped watching. The agent may still be working.")
 
 
 def _print_tool_event(ev: dict[str, Any], drain: _ChatDrain) -> None:
@@ -765,7 +870,7 @@ def _print_tool_event(ev: dict[str, Any], drain: _ChatDrain) -> None:
         preview = json.dumps(ev.get("input", {}), default=str)[:140]
         print(f"  • {ev.get('toolName', '?')}({preview})", flush=True)
     elif etype == "tool-output-available":
-        name = drain.tool_inputs.get(ev.get("toolCallId", ""), {}).get("name", "?")
+        name = drain.tool_name(ev.get("toolCallId", "")) or "?"
         output = ev.get("output", {})
         if isinstance(output, dict) and "error" in output:
             print(f"    ✗ {name} errored: {str(output['error'])[:120]}", flush=True)
@@ -864,6 +969,95 @@ def _prompt_choice(card: dict[str, Any]) -> str | None:
         if card.get("allow_other") and not raw.replace(",", "").isdigit():
             return raw
         print_error("Pick an option number or type its label.")
+
+
+# ── Background work (jobs) ──────────────────────────────────────────────────
+
+
+@library_app.command("job")
+def job_cmd(
+    ctx: typer.Context,
+    chat_id: str = typer.Argument(..., help="The Library chat that started it."),
+    wait: bool = typer.Option(
+        False, "--wait", help="Wait until it ends or needs you."
+    ),
+    timeout: float = typer.Option(
+        480.0, "--timeout", help="Seconds to wait with --wait (default 8 minutes)."
+    ),
+    stop: bool = typer.Option(False, "--stop", help="Stop it. What it made is kept."),
+) -> None:
+    """Read the work the agent started in the background from a chat.
+
+    Exits with the work's own outcome: 0 done, 1 failed, 10 needs your answer,
+    11 needs your approval, 12 still working, 13 partly done. Needs a signed-in
+    person: an API key has no background work.
+    """
+    is_json = bool(ctx.ensure_object(dict).get("json"))
+    if wait and stop:
+        raise typer.BadParameter("--wait and --stop do not go together.")
+    client = get_client(ctx)
+    if not is_person(client):
+        end_command(
+            Outcome(
+                FAILED,
+                "Background work belongs to a signed-in person, not an API key. "
+                "Sign in with 'querri auth login' and unset QUERRI_API_KEY.",
+                code="person_only",
+            ),
+            is_json=is_json, payload={"chat_id": chat_id},
+        )
+    refused = ""
+    try:
+        if stop:
+            reply = client.library.stop_job(chat_id)
+            if not reply.get("stopped"):
+                refused = "There was nothing running to stop."
+        job = _read_job(client, chat_id)
+        deadline = time.monotonic() + timeout
+        while (
+            wait and job and job_outcome(job).status == WORKING
+            and time.monotonic() < deadline
+        ):
+            time.sleep(JOB_POLL_SECONDS)
+            job = _read_job(client, chat_id)
+    except Exception as exc:
+        raise typer.Exit(code=handle_api_error(exc, is_json=is_json)) from None
+
+    if job is None:
+        outcome = Outcome(
+            FAILED, "This chat has no background work.", code="no_job"
+        )
+    elif refused:
+        outcome = Outcome(FAILED, refused, code="refused", job=job)
+    elif stop:
+        outcome = Outcome(DONE, job=job)
+    else:
+        outcome = job_outcome(job)
+    if job and not is_json:
+        print_job(client, job, chat_id)
+        if outcome.done:
+            print_success("Stopped." if stop else "The background work is done.")
+    end_command(
+        outcome, is_json=is_json,
+        payload={"chat_id": chat_id, "chat_url": chat_link(client, chat_id)},
+    )
+
+
+#: How often ``library job --wait`` looks.
+JOB_POLL_SECONDS = 5.0
+
+
+def _read_job(client: Any, chat_id: str) -> dict[str, Any] | None:
+    """The job now, moved on first when it has something ready.
+
+    Reading a job tells the server that someone is watching it, and it then leaves
+    the next step to the watcher.
+    """
+    job: dict[str, Any] | None = client.library.get_job(chat_id)
+    if job and job.get("live") and job.get("news") and job.get("started_by_me"):
+        client.library.advance_job(chat_id)
+        job = client.library.get_job(chat_id)
+    return job
 
 
 # ── Onboarding (Phase 3 / W01) ──────────────────────────────────────────────
@@ -972,6 +1166,7 @@ def onboard(
 
         # Stream one agent turn.
         assistant_chunks: list[str] = []
+        reader = TurnReader()
         tool_inputs: dict[str, dict[str, Any]] = {}
         turn_meta: dict[str, Any] = {}
         try:
@@ -981,6 +1176,7 @@ def onboard(
                 chat_id=chat_id,
                 mode="onboarding",
             ):
+                reader.feed(ev)
                 etype = ev.get("type", "")
                 if etype == "tool-input-available":
                     name = ev.get("toolName", "?")
@@ -1011,19 +1207,24 @@ def onboard(
                     assistant_chunks.append(ev.get("delta", ""))
                 elif etype == "data-librarian":
                     turn_meta = ev.get("data", {})
-                    chat_id = turn_meta.get("chat_id", chat_id)
-                elif etype == "finish":
-                    pass
-        except typer.Exit:
-            raise
+        except StreamError as exc:
+            reader.lost(str(exc))
         except Exception as exc:
             raise typer.Exit(code=handle_api_error(exc, is_json=False)) from None
 
+        chat_id = reader.chat_id or chat_id
         _print_assistant_block(turn_meta, assistant_chunks)
         if chat_id:
             ctx_data[f"onboard_chat_id::{lib_id}"] = chat_id
             _write_library_context(client, ctx_data)
             final_lib_recap_chat = chat_id
+        ended = reader.outcome()
+        if ended.choices:
+            _print_choice_card(ended.choices)
+        if ended.approvals:
+            print_approvals(client, ended.approvals, chat_id or "")
+        if ended.status in (FAILED, CUT_OFF, NEEDS_APPROVAL):
+            end_command(ended, is_json=False)
 
         # Prompt for the next user input.
         try:
@@ -1355,8 +1556,7 @@ def delete_node(
 ) -> None:
     """Delete a Library node (and its edges)."""
     obj = ctx.ensure_object(dict)
-    if not yes and not typer.confirm(f"Delete {node_id}?", default=False):
-        raise typer.Exit(code=1)
+    confirm_or_exit(ctx, f"Delete {node_id}? This cannot be undone.", yes=yes)
     client = get_client(ctx)
     try:
         result = client.library.delete_node(node_id)
@@ -1479,7 +1679,7 @@ def view_build(
     ]
     if not is_json:
         typer.echo("Building view (this can take 30-90s)…", err=True)
-    result: dict[str, Any] = {}
+    reader = TurnReader()
     try:
         for ev in client.library.build_view_stream(
             collection_id=collection_id,
@@ -1490,20 +1690,18 @@ def view_build(
             instructions=instructions,
             **workspace_kwarg(client),
         ):
-            etype = ev.get("type", "")
-            if etype == "data-view-built":
-                result = ev.get("data", {}) or {}
-            elif etype == "tool-input-available" and not obj.get("json"):
+            reader.feed(ev)
+            if ev.get("type") == "tool-input-available" and not is_json:
                 typer.echo(f"  ⚡ {ev.get('toolName', '?')}", err=True)
+    except StreamError as exc:
+        reader.lost(str(exc))
     except Exception as exc:
-        raise typer.Exit(code=handle_api_error(exc, is_json=obj.get("json"))) from None
+        raise typer.Exit(code=handle_api_error(exc, is_json=is_json)) from None
 
-    if obj.get("json"):
-        print_json(result)
+    result = reader.built or {}
+    end_command(reader.build_outcome(), is_json=is_json, payload=result)
+    if is_json:
         return
-    if result.get("error"):
-        print_error(f"View build failed: {result['error']}")
-        raise typer.Exit(code=1)
     if obj.get("quiet"):
         print_id(result.get("view_uuid", ""))
         return
@@ -1924,6 +2122,9 @@ def ask(
     under RLS, and returns a narrative answer with provenance. Read-only —
     declines honestly when no source clears the bar.
 
+    Exits 0 only when the question was answered: 1 when it was declined, 13 when
+    only part of it was answered.
+
     Scoped to the active workspace (``querri workspace use``, or
     ``--workspace``): the answer comes only from data you can see from where you
     are standing. The scope the answer was actually produced under is printed
@@ -1937,8 +2138,18 @@ def ask(
     except Exception as exc:
         raise typer.Exit(code=handle_api_error(exc, is_json=obj.get("json"))) from None
 
+    outcome = Outcome(DONE)
+    if result.declined:
+        outcome = Outcome(FAILED, "The question was not answered.", code="declined")
+    elif result.status == "partial":
+        outcome = Outcome(PARTIAL, "Only part of the question was answered.")
     if obj.get("json"):
-        print_json(result.model_dump())
+        # ``outcome`` here is the server's own word for this answer, as before.
+        print_json({
+            **outcome.as_dict(), **result.model_dump(),
+        })
+        if not outcome.done:
+            raise typer.Exit(code=outcome.exit_code)
         return
 
     if result.declined:
@@ -1960,7 +2171,7 @@ def ask(
                     ("sql", "Attempted SQL"),
                 ],
             )
-        return
+        end_command(outcome, is_json=False)
     print_success(result.answer)
     _print_scope(result.workspace_id)
     # Provenance is per-cluster: one block per contributing source cluster.
@@ -1974,6 +2185,7 @@ def ask(
                 ("generated_sql", "SQL"),
             ],
         )
+    end_command(outcome, is_json=False)
 
 
 @library_app.command("eval")
@@ -2065,8 +2277,15 @@ def consolidate_cmd(
     except Exception as exc:
         raise typer.Exit(code=handle_api_error(exc, is_json=obj.get("json"))) from None
 
+    ok = [o for o in result.commissioned if o.get("status") == "commissioned"]
+    outcome = Outcome(DONE)
+    if not result.dry_run and len(ok) < len(result.commissioned):
+        outcome = Outcome(
+            PARTIAL if ok else FAILED,
+            f"{len(ok)} of {len(result.commissioned)} Views were built.",
+        )
     if obj.get("json"):
-        print_json(result.model_dump())
+        end_command(outcome, is_json=True, payload=result.model_dump())
         return
 
     if result.dry_run:
@@ -2099,7 +2318,6 @@ def consolidate_cmd(
         )
         return
 
-    ok = [o for o in result.commissioned if o.get("status") == "commissioned"]
     print_success(f"Commissioned {len(ok)}/{len(result.commissioned)} view(s)")
     for o in result.commissioned:
         mark = "✓" if o.get("status") == "commissioned" else "✗"
@@ -2125,6 +2343,7 @@ def consolidate_cmd(
                 ("uerr", "Unified error"),
             ]
         print_detail(fields, cols)
+    end_command(outcome, is_json=False)
 
 
 # ── Zoom (vector-seeded multi-focal graph zoom) ───────────────────────────

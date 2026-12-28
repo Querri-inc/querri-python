@@ -1,5 +1,78 @@
 # Changelog
 
+## 2.5.0 (2026-12-28)
+
+The CLI no longer reports failed, cut-off, paused or unpaid agent work as
+finished.
+
+### Scripts may need a change
+
+- **Agent commands exit 0 only when the work is done.** They used to exit 0
+  after most failures too. The new codes:
+
+  | Exit | `outcome` | Meaning |
+  |---|---|---|
+  | 0 | `done` | Finished |
+  | 1 | `failed` | It did not happen: an error, a refusal, no credits left |
+  | 10 | `needs_answer` | The agent asked you something |
+  | 11 | `needs_approval` | The agent wants to act and waits for your yes |
+  | 12 | `working` | Still going in the background |
+  | 13 | `partial` | Only part of it was done |
+  | 14 | `cut_off` | It stopped before its end, or ended in a way this version does not know |
+
+  This covers `library chat`, `library ask`, `library view-build`,
+  `library onboard`, `library consolidate`, `project chat`, `chat stream`,
+  `project add-source`, `project run --wait`, `view chat`, `view new --prompt`,
+  `view run` and `dashboard refresh --wait`. Codes 2 to 6 (sign-in, not found,
+  rate limit, server error, forbidden) are unchanged. `project chat` exits 10
+  when the agent ends on a question or an offer, even after a full answer.
+- **`project run --wait` and `view run` exit 12 when they stop waiting.** It was
+  1. The run goes on, so 12 means "check again", not "failed".
+- **Permanent commands, and commands that give access, ask first.** Pass `--yes`
+  (`-y`) in scripts: without a terminal they refuse and exit 1, and a piped `y`
+  no longer counts. These are every `delete`; `key new`, `user new`, and
+  `user update` with a role; `share project add`, `share dashboard add`,
+  `share source add`, `share source org` and `share workspace add`;
+  `workspace add-member`; and `policy remove`.
+- **Removed, because the server never supported them:** `dashboard new`,
+  `dashboard delete`, `source sync`, `share source list` and
+  `share source remove`. To make a dashboard, ask the agent:
+  `querri library chat "build a dashboard of ..."`.
+- **SDK: `for chunk in stream` and `stream.text()` raise `StreamError`** when the
+  turn failed or was cut off, after giving you the text that did arrive.
+- **SDK: a POST or PATCH that times out after it was sent is not sent again.**
+  It raises `APIError` with `code="no_answer"`, because the work may have been
+  done, and charged for, the first time. Requests that never reached the server
+  are still sent again.
+
+### Added
+
+- `querri library chat` shows what the agent wants to do when it needs a yes, with
+  a link to the chat in Querri, where you approve it. `--cancel` drops the action,
+  so the chat can go on.
+- `querri library job CHAT_ID` reads the work an agent started in the
+  background, with `--wait`, `--timeout` and `--stop`. A plan that waits is
+  started in Querri. It needs a signed-in person. `library chat` tells you when it started some.
+- `--json` on every agent command has `outcome`, `exit_code` and, when the work
+  is not done, `message`. `error`, `choices`, `approvals` and `job` are there
+  when they apply. `view chat` and `view new --prompt` also print the agent's
+  `text`.
+- SDK: `stream.outcome` on chat streams. `ChatResponse` has `outcome`,
+  `message`, `code` and `approvals`; `AskResponse` has `status` and `explained`.
+- SDK: `client.library.chat()` and `chat_stream()` take `cancel_pending=`.
+  New: `get_job`, `advance_job`, `stop_job` and `cancel_chat` (sync and async).
+
+### Fixed
+
+- `for chunk in stream` and `stream.text()` return the text again. They read an
+  old stream format and gave back nothing.
+- `dashboard refresh --wait` checks each project behind the dashboard, and names
+  the ones that failed.
+- Ctrl-C in a chat asks the server to stop the agent. Closing the connection
+  alone left it running.
+- `--model` is marked as ignored on `project chat` and `chat stream`; the server
+  never read it. Use `--fast` or `--thorough`.
+
 ## 2.4.0 (2026-12-14)
 
 ### Added

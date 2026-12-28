@@ -200,6 +200,8 @@ class TestChatStreamEvents:
                 "",
                 "event: text-delta",
                 'data: {"textDelta": " world"}',
+                "event: finish",
+                "data: {}",
             ]
         )
         stream = ChatStream(response)

@@ -237,6 +237,38 @@ def print_error(message: str) -> None:
         print(f"Error: {message}", file=sys.stderr)
 
 
+def has_terminal() -> bool:
+    """Is there someone to ask?"""
+    return sys.stdin.isatty()
+
+
+def confirm_or_exit(ctx: typer.Context, question: str, *, yes: bool) -> None:
+    """Ask before something permanent, or something that gives access.
+
+    With no terminal to ask in, refuse unless ``--yes`` was passed: a script must
+    say so itself. The question goes to stderr, so ``--json`` output stays clean.
+    """
+    if yes:
+        return
+    obj = ctx.ensure_object(dict)
+    if obj.get("no_input") or not has_terminal():
+        message = f"{question} Nothing was done. Pass --yes to go ahead."
+        if obj.get("json"):
+            print_json_error("confirmation_required", message, EXIT_ERROR)
+        else:
+            print_error(message)
+        raise typer.Exit(code=EXIT_ERROR)
+    if not typer.confirm(question, default=False, err=True):
+        print("Nothing was done.", file=sys.stderr)
+        raise typer.Exit(code=EXIT_ERROR)
+
+
+#: ``--yes`` on a command that asks first.
+YES_OPTION: Any = typer.Option(
+    False, "--yes", "-y", help="Do it without asking. Needed in scripts."
+)
+
+
 def print_json_error(
     error_type: str,
     message: str,

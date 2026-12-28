@@ -15,6 +15,8 @@ from querri.cli._context import (
     workspace_kwarg,
 )
 from querri.cli._output import (
+    YES_OPTION,
+    confirm_or_exit,
     handle_api_error,
     print_detail,
     print_error,
@@ -554,6 +556,7 @@ def update_source(
 def delete_source(
     ctx: typer.Context,
     source_id: str | None = typer.Argument(default=None, help="Source ID."),
+    yes: bool = YES_OPTION,
 ) -> None:
     """Delete a data source."""
     if source_id is None:
@@ -567,6 +570,9 @@ def delete_source(
             )
             raise typer.Exit(code=1)
     obj = ctx.ensure_object(dict)
+    confirm_or_exit(
+        ctx, f"Delete source {source_id} and its data? This cannot be undone.", yes=yes
+    )
     client = get_client(ctx)
     try:
         client.sources.delete(source_id)
@@ -577,34 +583,6 @@ def delete_source(
         print_json({"id": source_id, "deleted": True})
     else:
         print_success(f"Deleted source {source_id}")
-
-
-@sources_app.command("sync")
-def sync_source(
-    ctx: typer.Context,
-    source_id: str | None = typer.Argument(default=None, help="Source ID."),
-) -> None:
-    """Trigger a source sync."""
-    if source_id is None:
-        if sys.stdin.isatty():
-            source_id = input("Source ID: ").strip()
-        else:
-            print_error(
-                "Missing required argument <SOURCE_ID>."
-                " Usage: querri source sync <SOURCE_ID>"
-            )
-            raise typer.Exit(code=1)
-    obj = ctx.ensure_object(dict)
-    client = get_client(ctx)
-    try:
-        result = client.sources.sync(source_id)
-    except Exception as exc:
-        raise typer.Exit(code=handle_api_error(exc, is_json=obj.get("json"))) from None
-
-    if obj.get("json"):
-        print_json(result)
-    else:
-        print_success(f"Sync queued for source {source_id}")
 
 
 @sources_app.command("connectors")

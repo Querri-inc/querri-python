@@ -47,9 +47,9 @@ querri library record-fact \
   "orders.status enum gained 'awaiting_carrier' in Mar 2026" \
   --attach <source-node-id> --kind data_quality
 
-# 7. Have the agent commission a new view.
+# 7. Have the agent build a new view.
 querri library chat \
-  "Commission a view called orders_by_country that sums total_amount grouped by shipping_country, using the orders source. Build it." \
+  "Build a view called orders_by_country that sums total_amount grouped by shipping_country, using the orders source." \
   --show-tools
 ```
 
@@ -91,7 +91,12 @@ All commands accept `--json` (a top-level flag, e.g. `querri --json library stat
 |---|---|
 | `querri library record-fact "<statement>" --attach <node-id> [--attach <id>] [--kind <K>] [--evidence <url>] [--confidence X]` | Create a `Fact` node + `about` edges to each `--attach` target. `--kind` is one of `contextual_note` (default), `data_quality`, `timing`, `scope_constraint`. |
 | `querri library view-rename <view-stub-id> [--name "<name>"] [--display-name "<title>"] [--summary "<text>"]` | Rename / re-describe a view across BOTH its layers — the graph ViewStub (re-embedded for search/routing) and the legacy source doc the Sources tab renders. `--display-name` defaults to a sentence-cased `--name` (`revenue_by_channel` → `Revenue by channel`). SDK: `client.library.rename_view(...)`. |
-| `querri library chat "<message>" [--new] [--chat-id <id>] [--show-tools]` | Streaming chat with the LibrarianAgent. Three tools available to the agent: `search_graph`, `record_fact`, `commission_view`. `--show-tools` prints tool calls + Views-agent progress dots in real time. Active chat id persists per-library so subsequent calls continue the same conversation; `--new` starts fresh. |
+| `querri library chat "<message>" [--new] [--chat-id <id>] [--answer <n>] [--cancel] [--show-tools]` | Ask the Library agent: questions, analysis, dashboards, rules, views. `--answer` answers its choice card. An action it needs a yes for is approved in Querri; `--cancel` drops it. `--show-tools` prints its tool calls. The chat id persists per library, so later calls continue the same conversation; `--new` starts fresh. |
+| `querri library job <chat-id> [--wait] [--timeout <s>] [--stop]` | Read or stop the work the agent runs in the background. Needs a signed-in person, not an API key. |
+
+The agent commands exit 0 only when the work is done: 1 failed, 10 needs your
+answer, 11 needs your approval, 12 still working, 13 partly done, 14 cut off.
+`--json` has the same in `outcome` and `exit_code`.
 
 ### Bulk / admin
 
@@ -145,6 +150,7 @@ result = client.library.chat(
     message="What collections relate to revenue?",
     chat_id=None,                       # omit to start fresh
 )
+print(result.outcome, result.message)   # "done", or how else it ended and why
 print(result.narrative)                 # every text segment the agent streamed
 print(result.tool_calls)                # list of {name, input, result, duration_ms}
 # result.assistant_message is the LAST turn's text only — a run that writes its
@@ -159,26 +165,47 @@ if result.choices:
         library_id="lib_...", message=label, chat_id=result.chat_id,
     )
 
+# The agent may wait for a yes before it acts. A person gives it in Querri. Until
+# then the chat refuses other messages, unless you cancel what it waits for.
+if result.outcome == "needs_approval":
+    for action in result.approvals:
+        print((action.get("plan") or {}).get("title"))
+    result = client.library.chat(
+        library_id="lib_...", message="Leave it as it is", chat_id=result.chat_id,
+        cancel_pending=True,
+    )
+
+# It may also leave work running in the background (signed-in people only).
+if result.outcome == "working":
+    job = client.library.get_job(result.chat_id)
+
 # Chat — streaming events (sync iterator)
 for event in client.library.chat_stream(
     library_id="lib_...",
-    message="Commission a payment_failures view from the payments source",
+    message="Build a payment_failures view from the payments source",
 ):
-    print(event["type"], event.get("name") or event.get("text", "")[:80])
+    print(event["type"], event.get("toolName") or event.get("delta", "")[:80])
 ```
 
 ### Streaming event types
 
-The chat stream yields these `type`s (in order, typically):
+The chat stream yields these `type`s. New ones may appear, so skip any you do
+not know:
 
 | Type | Payload |
 |---|---|
-| `tool_use` | `{tool_use_id, name, input}` — emitted right before each tool call |
-| `tool_progress` | `{tool_use_id, raw}` — pass-through inner-agent SSE chunks during `commission_view` |
-| `tool_result` | `{tool_use_id, name, input, result, duration_ms}` |
-| `assistant_text` | `{text}` — terminal LLM text in the final turn |
-| `done` | `{chat_id, library_id, assistant_message, turns_used, stop_reason, input_tokens, output_tokens, total_ms}` |
-| `error` | `{message}` — stream-level failure |
+| `data-chat-id` | The chat's id, first in the stream |
+| `text-delta` | `{id, delta}`: a piece of the agent's text |
+| `tool-input-available` | `{toolCallId, toolName, input}`: right before a tool runs |
+| `tool-output-available` | `{toolCallId, output}`: what it returned. Match it to its call by `toolCallId` |
+| `data-approval-request` | An action that waits for a yes |
+| `data-approval-result` | What became of an action that was decided |
+| `error` | `{errorText}`: the turn failed |
+| `finish` | The turn's own end. A stream without it was cut off |
+
+A `finish` does not mean the work is done: the turn may have ended on a question,
+an approval or an error. `client.library.chat()` reads all of this for you and
+puts the answer in `result.outcome`.
 
 ## Scopes
 

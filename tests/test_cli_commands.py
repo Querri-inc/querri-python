@@ -14,6 +14,7 @@ import respx
 from typer.testing import CliRunner
 
 from querri.cli._app import main_app
+from querri.types.chat import ChatCancelResponse
 
 runner = CliRunner()
 
@@ -139,7 +140,7 @@ class TestUsersCommands:
                 [
                     *_GLOBAL,
                     "user",
-                    "new",
+                    "new", "-y",
                     "--email",
                     "alice@example.com",
                     "--role",
@@ -163,7 +164,7 @@ class TestUsersCommands:
         with patch("querri.cli.users.get_client", return_value=mock_client):
             result = runner.invoke(
                 main_app,
-                [*_GLOBAL, *_JSON, "user", "new", "--email", "alice@example.com"],
+                [*_GLOBAL, *_JSON, "user", "new", "-y", "--email", "alice@example.com"],
             )
         assert result.exit_code == 0
         data = json.loads(result.output)
@@ -175,7 +176,10 @@ class TestUsersCommands:
         with patch("querri.cli.users.get_client", return_value=mock_client):
             result = runner.invoke(
                 main_app,
-                [*_GLOBAL, *_QUIET, "user", "new", "--email", "alice@example.com"],
+                [
+                    *_GLOBAL, *_QUIET, "user", "new", "-y",
+                    "--email", "alice@example.com",
+                ],
             )
         assert result.exit_code == 0
         assert result.output.strip() == "usr_1"
@@ -194,7 +198,7 @@ class TestUsersCommands:
         with patch("querri.cli.users.get_client", return_value=mock_client):
             result = runner.invoke(
                 main_app,
-                [*_GLOBAL, "user", "update", "usr_1", "--role", "admin"],
+                [*_GLOBAL, "user", "update", "-y", "usr_1", "--role", "admin"],
             )
         assert result.exit_code == 0
         mock_client.users.update.assert_called_once_with("usr_1", role="admin")
@@ -230,7 +234,7 @@ class TestUsersCommands:
                 [
                     *_GLOBAL,
                     "user",
-                    "update",
+                    "update", "-y",
                     "usr_1",
                     "--role",
                     "admin",
@@ -249,7 +253,7 @@ class TestUsersCommands:
         with patch("querri.cli.users.get_client", return_value=mock_client):
             result = runner.invoke(
                 main_app,
-                [*_GLOBAL, *_JSON, "user", "update", "usr_1", "--role", "admin"],
+                [*_GLOBAL, *_JSON, "user", "update", "-y", "usr_1", "--role", "admin"],
             )
         assert result.exit_code == 0
         data = json.loads(result.output)
@@ -264,7 +268,9 @@ class TestUsersCommands:
     def test_user_delete(self) -> None:
         mock_client = MagicMock()
         with patch("querri.cli.users.get_client", return_value=mock_client):
-            result = runner.invoke(main_app, [*_GLOBAL, "user", "delete", "usr_1"])
+            result = runner.invoke(
+                main_app, [*_GLOBAL, "user", "delete", "usr_1", "-y"]
+            )
         assert result.exit_code == 0
         assert "Deleted" in result.output
         mock_client.users.delete.assert_called_once_with("usr_1")
@@ -273,7 +279,7 @@ class TestUsersCommands:
         mock_client = MagicMock()
         with patch("querri.cli.users.get_client", return_value=mock_client):
             result = runner.invoke(
-                main_app, [*_GLOBAL, *_JSON, "user", "delete", "usr_1"]
+                main_app, [*_GLOBAL, *_JSON, "user", "delete", "usr_1", "-y"]
             )
         assert result.exit_code == 0
         data = json.loads(result.output)
@@ -290,7 +296,7 @@ class TestUsersCommands:
 
 
 class TestDashboardsCommands:
-    """Tests for querri dashboard list/get/new/update/delete/refresh."""
+    """Tests for querri dashboard list/get/update/refresh."""
 
     def _make_dashboard(self, **overrides):
         from querri.types.dashboard import Dashboard
@@ -359,34 +365,6 @@ class TestDashboardsCommands:
         result = runner.invoke(main_app, [*_GLOBAL, "dashboard", "get"])
         assert result.exit_code != 0
 
-    # -- new ----------------------------------------------------------------
-
-    def test_dashboard_new(self) -> None:
-        mock_client = MagicMock()
-        mock_client.dashboards.create.return_value = self._make_dashboard()
-        with patch("querri.cli.dashboards.get_client", return_value=mock_client):
-            result = runner.invoke(
-                main_app,
-                [*_GLOBAL, "dashboard", "new", "--name", "Sales Dashboard"],
-            )
-        assert result.exit_code == 0
-        assert "Created" in result.output
-
-    def test_dashboard_new_quiet(self) -> None:
-        mock_client = MagicMock()
-        mock_client.dashboards.create.return_value = self._make_dashboard()
-        with patch("querri.cli.dashboards.get_client", return_value=mock_client):
-            result = runner.invoke(
-                main_app,
-                [*_GLOBAL, *_QUIET, "dashboard", "new", "--name", "Sales Dashboard"],
-            )
-        assert result.exit_code == 0
-        assert result.output.strip() == "dash_1"
-
-    def test_dashboard_new_missing_name(self) -> None:
-        result = runner.invoke(main_app, [*_GLOBAL, "dashboard", "new"])
-        assert result.exit_code != 0
-
     # -- update -------------------------------------------------------------
 
     def test_dashboard_update(self) -> None:
@@ -409,27 +387,6 @@ class TestDashboardsCommands:
         assert result.exit_code == 0
         data = json.loads(result.output)
         assert data["updated"] is True
-
-    # -- delete -------------------------------------------------------------
-
-    def test_dashboard_delete(self) -> None:
-        mock_client = MagicMock()
-        with patch("querri.cli.dashboards.get_client", return_value=mock_client):
-            result = runner.invoke(
-                main_app, [*_GLOBAL, "dashboard", "delete", "dash_1"]
-            )
-        assert result.exit_code == 0
-        assert "Deleted" in result.output
-
-    def test_dashboard_delete_json(self) -> None:
-        mock_client = MagicMock()
-        with patch("querri.cli.dashboards.get_client", return_value=mock_client):
-            result = runner.invoke(
-                main_app, [*_GLOBAL, *_JSON, "dashboard", "delete", "dash_1"]
-            )
-        assert result.exit_code == 0
-        data = json.loads(result.output)
-        assert data["deleted"] is True
 
     # -- refresh ------------------------------------------------------------
 
@@ -570,7 +527,10 @@ class TestKeysCommands:
         with patch("querri.cli.keys.get_client", return_value=mock_client):
             result = runner.invoke(
                 main_app,
-                [*_GLOBAL, "key", "new", "--name", "My Key", "--scopes", "data:read"],
+                [
+                    *_GLOBAL, "key", "new", "-y",
+                    "--name", "My Key", "--scopes", "data:read",
+                ],
             )
         assert result.exit_code == 0
         assert "Created" in result.output
@@ -585,7 +545,7 @@ class TestKeysCommands:
                     *_GLOBAL,
                     *_JSON,
                     "key",
-                    "new",
+                    "new", "-y",
                     "--name",
                     "My Key",
                     "--scopes",
@@ -606,7 +566,7 @@ class TestKeysCommands:
                     *_GLOBAL,
                     *_QUIET,
                     "key",
-                    "new",
+                    "new", "-y",
                     "--name",
                     "My Key",
                     "--scopes",
@@ -631,7 +591,7 @@ class TestKeysCommands:
     def test_key_delete(self) -> None:
         mock_client = MagicMock()
         with patch("querri.cli.keys.get_client", return_value=mock_client):
-            result = runner.invoke(main_app, [*_GLOBAL, "key", "delete", "key_1"])
+            result = runner.invoke(main_app, [*_GLOBAL, "key", "delete", "key_1", "-y"])
         assert result.exit_code == 0
         assert "Deleted" in result.output
 
@@ -639,7 +599,7 @@ class TestKeysCommands:
         mock_client = MagicMock()
         with patch("querri.cli.keys.get_client", return_value=mock_client):
             result = runner.invoke(
-                main_app, [*_GLOBAL, *_JSON, "key", "delete", "key_1"]
+                main_app, [*_GLOBAL, *_JSON, "key", "delete", "key_1", "-y"]
             )
         assert result.exit_code == 0
         data = json.loads(result.output)
@@ -878,7 +838,9 @@ class TestSourcesCommands:
     def test_source_delete(self) -> None:
         mock_client = MagicMock()
         with patch("querri.cli.sources.get_client", return_value=mock_client):
-            result = runner.invoke(main_app, [*_GLOBAL, "source", "delete", "src_1"])
+            result = runner.invoke(
+                main_app, [*_GLOBAL, "source", "delete", "src_1", "-y"]
+            )
         assert result.exit_code == 0
         assert "Deleted" in result.output
 
@@ -886,7 +848,7 @@ class TestSourcesCommands:
         mock_client = MagicMock()
         with patch("querri.cli.sources.get_client", return_value=mock_client):
             result = runner.invoke(
-                main_app, [*_GLOBAL, *_JSON, "source", "delete", "src_1"]
+                main_app, [*_GLOBAL, *_JSON, "source", "delete", "src_1", "-y"]
             )
         assert result.exit_code == 0
         data = json.loads(result.output)
@@ -1041,7 +1003,7 @@ class TestViewsCommands:
     def test_view_delete(self) -> None:
         mock_client = MagicMock()
         with patch("querri.cli.views.get_client", return_value=mock_client):
-            result = runner.invoke(main_app, [*_GLOBAL, "view", "delete", "v_1"])
+            result = runner.invoke(main_app, [*_GLOBAL, "view", "delete", "v_1", "-y"])
         assert result.exit_code == 0
         assert "Deleted" in result.output
 
@@ -1049,7 +1011,7 @@ class TestViewsCommands:
         mock_client = MagicMock()
         with patch("querri.cli.views.get_client", return_value=mock_client):
             result = runner.invoke(
-                main_app, [*_GLOBAL, *_JSON, "view", "delete", "v_1"]
+                main_app, [*_GLOBAL, *_JSON, "view", "delete", "v_1", "-y"]
             )
         assert result.exit_code == 0
         data = json.loads(result.output)
@@ -1123,7 +1085,7 @@ class TestViewsCommands:
         }
         with patch("querri.cli.views.get_client", return_value=mock_client):
             result = runner.invoke(main_app, [*_GLOBAL, "view", "run"])
-        assert result.exit_code == 0
+        assert result.exit_code == 13
         # CliRunner captures both stdout and stderr in result.output
         assert "v_bad" in result.output
 
@@ -1148,7 +1110,7 @@ class TestViewsCommands:
         )
         with patch("querri.cli.views.get_client", return_value=mock_client):
             result = runner.invoke(main_app, [*_GLOBAL, "view", "run"])
-        assert result.exit_code == 1
+        assert result.exit_code == 12  # still building on the server
 
     def test_view_run_json(self) -> None:
         mock_client = MagicMock()
@@ -1290,7 +1252,9 @@ class TestFilesCommands:
     def test_file_delete(self) -> None:
         mock_client = MagicMock()
         with patch("querri.cli.files.get_client", return_value=mock_client):
-            result = runner.invoke(main_app, [*_GLOBAL, "file", "delete", "file_1"])
+            result = runner.invoke(
+                main_app, [*_GLOBAL, "file", "delete", "file_1", "-y"]
+            )
         assert result.exit_code == 0
         assert "Deleted" in result.output
 
@@ -1298,7 +1262,7 @@ class TestFilesCommands:
         mock_client = MagicMock()
         with patch("querri.cli.files.get_client", return_value=mock_client):
             result = runner.invoke(
-                main_app, [*_GLOBAL, *_JSON, "file", "delete", "file_1"]
+                main_app, [*_GLOBAL, *_JSON, "file", "delete", "file_1", "-y"]
             )
         assert result.exit_code == 0
         data = json.loads(result.output)
@@ -1464,7 +1428,9 @@ class TestPoliciesCommands:
     def test_policy_delete(self) -> None:
         mock_client = MagicMock()
         with patch("querri.cli.policies.get_client", return_value=mock_client):
-            result = runner.invoke(main_app, [*_GLOBAL, "policy", "delete", "pol_1"])
+            result = runner.invoke(
+                main_app, [*_GLOBAL, "policy", "delete", "pol_1", "-y"]
+            )
         assert result.exit_code == 0
         assert "Deleted" in result.output
 
@@ -1472,7 +1438,7 @@ class TestPoliciesCommands:
         mock_client = MagicMock()
         with patch("querri.cli.policies.get_client", return_value=mock_client):
             result = runner.invoke(
-                main_app, [*_GLOBAL, *_JSON, "policy", "delete", "pol_1"]
+                main_app, [*_GLOBAL, *_JSON, "policy", "delete", "pol_1", "-y"]
             )
         assert result.exit_code == 0
         data = json.loads(result.output)
@@ -1517,7 +1483,7 @@ class TestPoliciesCommands:
         mock_client = MagicMock()
         with patch("querri.cli.policies.get_client", return_value=mock_client):
             result = runner.invoke(
-                main_app, [*_GLOBAL, "policy", "remove", "pol_1", "usr_1"]
+                main_app, [*_GLOBAL, "policy", "remove", "-y", "pol_1", "usr_1"]
             )
         assert result.exit_code == 0
         assert "Removed" in result.output
@@ -1528,7 +1494,7 @@ class TestPoliciesCommands:
         with patch("querri.cli.policies.get_client", return_value=mock_client):
             result = runner.invoke(
                 main_app,
-                [*_GLOBAL, *_JSON, "policy", "remove", "pol_1", "usr_1"],
+                [*_GLOBAL, *_JSON, "policy", "remove", "-y", "pol_1", "usr_1"],
             )
         assert result.exit_code == 0
         data = json.loads(result.output)
@@ -2252,7 +2218,7 @@ class TestChatsCommands:
         with patch("querri.cli.chats.get_client", return_value=mock_client):
             result = runner.invoke(
                 main_app,
-                [*_GLOBAL, "chat", "delete", "proj_1", "chat_1"],
+                [*_GLOBAL, "chat", "delete", "proj_1", "chat_1", "-y"],
             )
         assert result.exit_code == 0
         assert "deleted" in result.output.lower()
@@ -2263,7 +2229,7 @@ class TestChatsCommands:
         with patch("querri.cli.chats.get_client", return_value=mock_client):
             result = runner.invoke(
                 main_app,
-                [*_GLOBAL, *_JSON, "chat", "delete", "proj_1", "chat_1"],
+                [*_GLOBAL, *_JSON, "chat", "delete", "proj_1", "chat_1", "-y"],
             )
         assert result.exit_code == 0
         data = json.loads(result.output)
@@ -2273,7 +2239,9 @@ class TestChatsCommands:
 
     def test_chat_cancel(self) -> None:
         mock_client = MagicMock()
-        mock_client.projects.chats.cancel.return_value = {"cancelled": True}
+        mock_client.projects.chats.cancel.return_value = ChatCancelResponse(
+            id="chat_1", message_id="msg_1", cancelled=True
+        )
         with patch("querri.cli.chats.get_client", return_value=mock_client):
             result = runner.invoke(
                 main_app,
@@ -2285,7 +2253,9 @@ class TestChatsCommands:
 
     def test_chat_cancel_json(self) -> None:
         mock_client = MagicMock()
-        mock_client.projects.chats.cancel.return_value = {"cancelled": True}
+        mock_client.projects.chats.cancel.return_value = ChatCancelResponse(
+            id="chat_1", message_id="msg_1", cancelled=True
+        )
         with patch("querri.cli.chats.get_client", return_value=mock_client):
             result = runner.invoke(
                 main_app,
@@ -2298,7 +2268,9 @@ class TestChatsCommands:
     def test_chat_cancel_uses_active_project_and_chat(self) -> None:
         """cancel falls back to active project + chat from profile."""
         mock_client = MagicMock()
-        mock_client.projects.chats.cancel.return_value = {"cancelled": True}
+        mock_client.projects.chats.cancel.return_value = ChatCancelResponse(
+            id="chat_1", message_id="msg_1", cancelled=True
+        )
         profile = self._mock_profile(
             active_project_id="proj_a", active_chat_id="chat_a"
         )
@@ -2335,7 +2307,10 @@ class TestSharingCommands:
         with patch("querri.cli.sharing.get_client", return_value=mock_client):
             result = runner.invoke(
                 main_app,
-                [*_GLOBAL, "share", "project", "add", "proj_1", "--user-id", "usr_1"],
+                [
+                    *_GLOBAL, "share", "project", "add", "-y",
+                    "proj_1", "--user-id", "usr_1",
+                ],
             )
         assert result.exit_code == 0
         assert "Shared" in result.output
@@ -2355,7 +2330,7 @@ class TestSharingCommands:
                     *_GLOBAL,
                     "share",
                     "project",
-                    "add",
+                    "add", "-y",
                     "proj_1",
                     "--user-id",
                     "usr_1",
@@ -2381,7 +2356,7 @@ class TestSharingCommands:
                     *_JSON,
                     "share",
                     "project",
-                    "add",
+                    "add", "-y",
                     "proj_1",
                     "--user-id",
                     "usr_1",
@@ -2457,7 +2432,10 @@ class TestSharingCommands:
         with patch("querri.cli.sharing.get_client", return_value=mock_client):
             result = runner.invoke(
                 main_app,
-                [*_GLOBAL, "share", "source", "org", "src_1", "--permission", "edit"],
+                [
+                    *_GLOBAL, "share", "source", "org", "-y",
+                    "src_1", "--permission", "edit",
+                ],
             )
         assert result.exit_code == 0
         assert "organization" in result.output
@@ -2493,7 +2471,7 @@ class TestSharingCommands:
         with patch("querri.cli.sharing.get_client", return_value=mock_client):
             result = runner.invoke(
                 main_app,
-                [*_GLOBAL, *_JSON, "share", "source", "org", "src_1"],
+                [*_GLOBAL, *_JSON, "share", "source", "org", "-y", "src_1"],
             )
         assert result.exit_code == 0
         data = json.loads(result.output)

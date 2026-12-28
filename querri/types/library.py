@@ -80,6 +80,11 @@ class AskResponse(_LibraryBase):
     declined: bool
     answer: str
     outcome: str = ""
+    #: How the work ended: ``done``, ``partial`` or ``blocked`` (empty from an
+    #: older server). A ``partial`` answer covers only part of the question.
+    status: str = ""
+    #: On a decline: the answer says why the data cannot answer.
+    explained: bool = False
     # Per-cluster (one entry per contributing source cluster): each carries
     # {cluster, tables, generated_sql, total_rows, rows}. None on decline.
     provenance: list[dict[str, Any]] | None = None
@@ -206,8 +211,8 @@ class ZoomStats(_LibraryBase):
 
 class ChatToolCall(_LibraryBase):
     name: str
-    input: dict[str, Any]
-    result: dict[str, Any]
+    input: Any = None
+    result: Any = None
     duration_ms: int
 
 
@@ -226,6 +231,17 @@ class ChatResponse(_LibraryBase):
     #: and for a creation review ``review`` + ``confirm_label``. Answer it by
     #: sending the chosen option's ``label`` as the next message in the chat.
     choices: dict[str, Any] | None = None
+    #: How the turn ended: ``done``, ``failed``, ``cut_off``, ``needs_answer``,
+    #: ``needs_approval``, ``working`` or ``partial``. Only ``done`` means the
+    #: work is finished.
+    outcome: str = "cut_off"
+    message: str = ""  #: Why it is not done, in plain words.
+    code: str = ""  #: A machine-readable reason, e.g. ``credit_refused``.
+    #: The actions waiting for a yes, each with ``tool_call_id``, ``tool_name``
+    #: and ``plan`` (``title``, ``effects``, ``warnings``). They are approved in
+    #: Querri. Until then the chat refuses other messages, unless you send one
+    #: with ``cancel_pending=True``.
+    approvals: list[dict[str, Any]] = []
     tool_calls: list[ChatToolCall] = []
     turns_used: int = 0
     stop_reason: str = ""

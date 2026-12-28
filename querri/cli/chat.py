@@ -10,6 +10,7 @@ if one doesn't exist yet. Designed for quick, stateful interaction:
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
@@ -19,6 +20,9 @@ from typing import Any
 
 import typer
 
+from querri._exceptions import StreamError
+from querri._outcome import CUT_OFF, WORKING, Outcome
+from querri.cli._agent import app_link, end_command
 from querri.cli._context import (
     _get_profile,
     _save_profile,
@@ -90,7 +94,9 @@ project_chat_app = typer.Typer(
 def chat_command(
     ctx: typer.Context,
     prompt: str | None = typer.Option(None, "--message", "-m", help="Message to send."),
-    model: str | None = typer.Option(None, "--model", help="Model selection."),
+    model: str | None = typer.Option(
+        None, "--model", help="Ignored by the server. Use --fast or --thorough."
+    ),
     new: bool = typer.Option(False, "--new", help="Force a new chat session."),
     reasoning: bool = typer.Option(False, "--reasoning", help="Show reasoning traces."),
     experimental_v2: bool = typer.Option(
@@ -122,9 +128,13 @@ def chat_command(
     Auto-creates a chat if none is active. Use --new to start a fresh
     conversation.
 
+    Exits 0 only when the work is done. 1 failed, 10 needs your answer (it may
+    already have answered and be offering next steps), 12 still working, 13
+    partly done, 14 cut off.
+
     Examples:
         querri project chat -m "summarize the data"
-        querri project chat --message "show me Q4 revenue" --model gpt-4o
+        querri project chat --message "show me Q4 revenue" --thorough
         querri project chat -m "start over" --new
         querri project chat -m "revenue by region" --fast
     """
@@ -231,7 +241,33 @@ def chat_command(
     except Exception as exc:
         raise typer.Exit(code=handle_api_error(exc, is_json=is_json)) from None
 
-    # Set up Ctrl+C handler
+    run_chat_turn(
+        client,
+        stream,
+        project_id=project_id,
+        chat_id=chat_id,
+        is_json=is_json,
+        is_interactive=is_interactive,
+        show_reasoning=reasoning,
+        debug_log=debug_log,
+    )
+
+
+def run_chat_turn(
+    client: Any,
+    stream: Any,
+    *,
+    project_id: str,
+    chat_id: str,
+    is_json: bool,
+    is_interactive: bool,
+    show_reasoning: bool,
+    debug_log: object | None = None,
+) -> None:
+    """Show one project chat turn and exit with how it ended.
+
+    Shared by ``project chat`` and ``chat stream``.
+    """
     cancelled = False
 
     def _sigint_handler(signum: int, frame: object) -> None:
@@ -240,35 +276,59 @@ def chat_command(
         stream._signal_cancel()
 
     old_handler = signal.signal(signal.SIGINT, _sigint_handler)
-
+    payload: dict[str, Any] = {}
     try:
         if is_json:
-            _stream_json(stream)
-        elif is_interactive:
-            _stream_rich(
-                stream,
-                show_reasoning=reasoning,
-                project_id=project_id,
-                client=client,
-                debug_log=debug_log,
-            )
+            payload = _stream_json(stream)
         else:
-            _stream_plain(
+            render = _stream_rich if is_interactive else _stream_plain
+            render(
                 stream,
-                show_reasoning=reasoning,
+                show_reasoning=show_reasoning,
                 project_id=project_id,
                 client=client,
                 debug_log=debug_log,
             )
+    except StreamError as exc:
+        # The stream's own outcome says so too; this is only what broke it.
+        logger.debug("Stream ended early: %s", exc)
     except Exception as exc:
         if not cancelled:
             raise typer.Exit(code=handle_api_error(exc, is_json=is_json)) from None
     finally:
         signal.signal(signal.SIGINT, old_handler)
 
+    outcome = stream.outcome
     if cancelled:
-        print_error("Stream cancelled.")
-        raise typer.Exit(code=EXIT_SUCCESS)
+        outcome = _stop_turn(client, project_id, chat_id)
+    if outcome.choices and not is_json:
+        for i, option in enumerate(outcome.choices.get("options") or [], 1):
+            print(f"  {i}. {option.get('label') or option.get('prompt') or ''}")
+        print(
+            '\nAnswer with: querri project chat -m "<the option, or your own words>"',
+            file=sys.stderr,
+        )
+    end_command(
+        outcome,
+        is_json=is_json,
+        payload={
+            **payload,
+            "project_id": project_id,
+            "chat_id": chat_id,
+            "project_url": app_link(client, f"/project/{project_id}"),
+        },
+    )
+
+
+def _stop_turn(client: Any, project_id: str, chat_id: str) -> Outcome:
+    """Ctrl-C. Closing the connection does not stop the agent, so ask it to stop."""
+    try:
+        stopped = client.projects.chats.cancel(project_id, chat_id).cancelled is True
+    except Exception:  # noqa: BLE001 — then it may well be running
+        stopped = False
+    if stopped:
+        return Outcome(CUT_OFF, "You stopped it. What it had finished is kept.")
+    return Outcome(WORKING, "You stopped watching. The agent may still be working.")
 
 
 # ---------------------------------------------------------------------------
@@ -348,20 +408,15 @@ def _stream_plain(
                 _render_step_result_event(Console(), event, project_id, client)
                 step_results_rendered = True
                 final_steps.clear()  # Prevent fallback from re-rendering
-        elif event.event_type == "tool-output-available":
-            if event.tool_name != "usage":
-                if not step_results_rendered:
-                    _accumulate_tool_output(event, final_steps)
-                status = _get_step_status_short(event.tool_data)
-                if status and status != last_status:
-                    print(f"\r\033[K  ⚙ {status}", end="", flush=True, file=sys.stderr)
-                    last_status = status
-        elif event.event_type == "terminate":
-            reason = event.terminate_reason or "unknown"
-            msg = event.terminate_message or ""
-            print(f"\nStream closed: {reason}. {msg}", file=sys.stderr)
-        elif event.event_type == "error":
-            print(f"\nError: {event.error}", file=sys.stderr)
+        elif (
+            event.event_type == "tool-output-available" and event.tool_name != "usage"
+        ):
+            if not step_results_rendered:
+                _accumulate_tool_output(event, final_steps)
+            status = _get_step_status_short(event.tool_data)
+            if status and status != last_status:
+                print(f"\r\033[K  ⚙ {status}", end="", flush=True, file=sys.stderr)
+                last_status = status
 
     # Clear any remaining status line
     if last_status:
@@ -472,20 +527,16 @@ def _stream_rich(
                 if project_id and client:
                     _render_step_result_event(console, event, project_id, client)
                 live.start()
-            elif event.event_type == "tool-output-available":
-                if event.tool_name != "usage":
-                    if not step_results_rendered:
-                        _accumulate_tool_output(event, final_steps)
-                    new_status = _get_step_status_short(event.tool_data)
-                    if new_status:
-                        status_line = f"⚙ {new_status}"
-                    live.update(_build_display())
-            elif event.event_type == "terminate":
-                reason = event.terminate_reason or "unknown"
-                msg = event.terminate_message or "Start a new chat to continue."
-                console.print(f"\n[dim]Stream closed: {reason}. {msg}[/dim]")
-            elif event.event_type == "error":
-                console.print(f"\n[red]Error: {event.error}[/red]")
+            elif (
+                event.event_type == "tool-output-available"
+                and event.tool_name != "usage"
+            ):
+                if not step_results_rendered:
+                    _accumulate_tool_output(event, final_steps)
+                new_status = _get_step_status_short(event.tool_data)
+                if new_status:
+                    status_line = f"⚙ {new_status}"
+                live.update(_build_display())
 
     _debug(debug_log, "Stream ended")
 
@@ -494,7 +545,7 @@ def _stream_rich(
         _render_accumulated_steps(console, final_steps, project_id, client)
 
 
-def _stream_json(stream: object) -> None:
+def _stream_json(stream: object) -> dict[str, Any]:
     from querri._streaming import ChatStream
 
     assert isinstance(stream, ChatStream)
@@ -505,19 +556,21 @@ def _stream_json(stream: object) -> None:
     files: list[dict[str, Any]] = []
     usage: dict[str, Any] | None = None
 
-    for event in stream.events():
-        if event.event_type == "text-delta" and event.text:
-            text_parts.append(event.text)
-        elif event.event_type == "reasoning-delta" and event.reasoning_text:
-            reasoning_parts.append(event.reasoning_text)
-        elif event.event_type == "tool-output-available":
-            tool_calls.append({"tool_name": event.tool_name, "output": event.tool_data})
-        elif event.event_type == "file":
-            files.append({"url": event.file_url, "media_type": event.media_type})
-        elif event.event_type == "finish":
-            usage = event.usage
-        elif event.event_type == "terminate":
-            text_parts.append(f"\n[Stream closed: {event.terminate_reason}]")
+    # A broken stream still prints what arrived; its outcome says it broke.
+    with contextlib.suppress(StreamError):
+        for event in stream.events():
+            if event.event_type == "text-delta" and event.text:
+                text_parts.append(event.text)
+            elif event.event_type == "reasoning-delta" and event.reasoning_text:
+                reasoning_parts.append(event.reasoning_text)
+            elif event.event_type == "tool-output-available":
+                tool_calls.append(
+                    {"tool_name": event.tool_name, "output": event.tool_data}
+                )
+            elif event.event_type == "file":
+                files.append({"url": event.file_url, "media_type": event.media_type})
+            elif event.event_type == "finish":
+                usage = event.usage
 
     result: dict[str, Any] = {
         "message_id": stream.message_id,
@@ -530,7 +583,7 @@ def _stream_json(stream: object) -> None:
     if usage:
         result["usage"] = usage
 
-    print_json(result)
+    return result
 
 
 # ---------------------------------------------------------------------------
